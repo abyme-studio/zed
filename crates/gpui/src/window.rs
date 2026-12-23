@@ -1989,8 +1989,17 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let failed_presents = failed_presents.clone();
-            let present_is_due = move || failed_presents.allow(&needs_present);
             let scene_animation_interval = scene_animation_interval.clone();
+            // An animated scene that failed waits out its pause as any other does.
+            let animation_interval = {
+                let failed_presents = failed_presents.clone();
+                move || {
+                    scene_animation_interval
+                        .get()
+                        .filter(|_| !failed_presents.pausing.get())
+                }
+            };
+            let present_is_due = move || failed_presents.allow(&needs_present);
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -2057,7 +2066,7 @@ impl Window {
                     || present_is_due()
                     || high_rate_input;
                 let has_frame_demand =
-                    has_demand_besides_animation || scene_animation_interval.get().is_some();
+                    has_demand_besides_animation || animation_interval().is_some();
 
                 // A scene already built but not yet presented (for example,
                 // deferred while waiting for a drawable) bypasses throttling so
@@ -2077,8 +2086,7 @@ impl Window {
                     thermal_state,
                     power_mode,
                 );
-                let animation_frame_interval = scene_animation_interval
-                    .get()
+                let animation_frame_interval = animation_interval()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
@@ -2146,7 +2154,7 @@ impl Window {
                 let should_draw = invalidator.is_dirty() || force_render;
                 let should_present = request_frame_options.require_presentation
                     || present_is_due()
-                    || scene_animation_interval.get().is_some()
+                    || animation_interval().is_some()
                     || high_rate_input;
                 let mut draw_outcome = None;
                 if should_draw {
@@ -2195,7 +2203,7 @@ impl Window {
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
-                            || window.scene_animation_interval.get().is_some()
+                            || animation_interval().is_some()
                             || window.present_is_due()
                         {
                             window.platform_window.schedule_frame();
@@ -2216,7 +2224,7 @@ impl Window {
                 // callbacks), re-arm the frame source explicitly.
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
-                    || scene_animation_interval.get().is_some()
+                    || animation_interval().is_some()
                     || present_is_due()
                 {
                     invalidator.wake_platform();
@@ -10236,7 +10244,8 @@ mod tests {
         );
         assert_eq!(test_window.frame_wake_count(), wakes);
 
-        cx.executor().advance_clock(super::FailedPresents::FIRST_PAUSE);
+        cx.executor()
+            .advance_clock(super::FailedPresents::FIRST_PAUSE);
         cx.run_until_parked();
         assert!(
             test_window.frame_scheduled(),
@@ -10249,6 +10258,47 @@ mod tests {
             assert!(!window.needs_present.get(), "the second try was drawn");
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_animated_scene_that_failed_waits_out_its_pause(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let test_window = cx.test_window(window.into());
+
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(!test_window.frame_scheduled());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.active.set(true);
+            window.draw(cx).clear(cx);
+            window.scene_animation_interval.set(Some(Duration::ZERO));
+        })
+        .unwrap();
+        test_window.set_next_draw_outcome(crate::DrawOutcome::Failed);
+        assert!(test_window.simulate_scheduled_frame());
+        let draws = test_window.draw_count();
+
+        // As above, the one frame asked for before the failure.
+        test_window.simulate_scheduled_frame();
+        assert_eq!(
+            test_window.draw_count(),
+            draws,
+            "the animation must not try the scene again during the pause"
+        );
+        assert!(!test_window.frame_scheduled());
+
+        cx.executor()
+            .advance_clock(super::FailedPresents::FIRST_PAUSE);
+        cx.run_until_parked();
+        assert!(test_window.simulate_scheduled_frame());
+        assert_eq!(test_window.draw_count(), draws + 1);
+        assert!(test_window.simulate_scheduled_frame());
+        assert_eq!(
+            test_window.draw_count(),
+            draws + 2,
+            "the animation goes on once the scene is drawn"
+        );
     }
 
     #[gpui::test]
