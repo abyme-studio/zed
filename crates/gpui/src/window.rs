@@ -1387,7 +1387,6 @@ pub(crate) struct InputRateTracker {
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
-/// Keeps throttled frames on a stable cadence despite callback delivery jitter.
 /// Presentations of the rendered scene that failed in a row.
 ///
 /// A platform that delivers a frame request every refresh would otherwise have
@@ -1416,8 +1415,15 @@ impl FailedPresents {
         self.count.set(0);
         self.pausing.set(false);
     }
+
+    /// Whether a scene waiting to be shown should ask for a frame now, rather
+    /// than wait for the pause after a failure to end.
+    fn allow(&self, needs_present: &Cell<bool>) -> bool {
+        needs_present.get() && !self.pausing.get()
+    }
 }
 
+/// Keeps throttled frames on a stable cadence despite callback delivery jitter.
 #[derive(Default)]
 struct FramePacer {
     last_frame: Option<Instant>,
@@ -1983,7 +1989,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let failed_presents = failed_presents.clone();
-            let present_is_due = move || needs_present.get() && !failed_presents.pausing.get();
+            let present_is_due = move || failed_presents.allow(&needs_present);
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
@@ -2190,7 +2196,7 @@ impl Window {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
-                            || present_is_due()
+                            || window.present_is_due()
                         {
                             window.platform_window.schedule_frame();
                         }
@@ -4295,6 +4301,11 @@ impl Window {
             }
         }
         outcome
+    }
+
+    /// Whether the rendered scene still has to be shown and may be tried now.
+    pub(crate) fn present_is_due(&self) -> bool {
+        self.failed_presents.allow(&self.needs_present)
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
@@ -9253,7 +9264,7 @@ mod tests {
             std::sync::Arc::new(crate::NoopTextSystem),
             std::sync::Arc::new(()),
             {
-                let (failures_left, attempts) = (failures_left.clone(), attempts.clone());
+                let attempts = attempts.clone();
                 move || {
                     Ok(Some(Box::new(FailingRenderer {
                         failures_left: failures_left.clone(),
@@ -10188,6 +10199,56 @@ mod tests {
             test_window.frame_scheduled(),
             "a rendered scene awaiting presentation must wake the render loop"
         );
+    }
+
+    #[gpui::test]
+    fn a_failed_scene_asks_for_no_frame_until_its_pause_ends(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let test_window = cx.test_window(window.into());
+
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(!test_window.frame_scheduled());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.active.set(true);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        test_window.set_next_draw_outcome(crate::DrawOutcome::Failed);
+        assert!(test_window.simulate_scheduled_frame());
+        let draws = test_window.draw_count();
+        let wakes = test_window.frame_wake_count();
+
+        // A frame asks for the next one before it draws, so one more is
+        // delivered. It draws nothing and asks for no other.
+        test_window.simulate_scheduled_frame();
+        assert_eq!(test_window.draw_count(), draws);
+        assert!(
+            !test_window.frame_scheduled(),
+            "a scene that failed must not keep the frames coming"
+        );
+
+        cx.update_window(window.into(), |_, _, _| {}).unwrap();
+        assert!(
+            !test_window.frame_scheduled(),
+            "an unrelated update during the pause must not ask for a frame"
+        );
+        assert_eq!(test_window.frame_wake_count(), wakes);
+
+        cx.executor().advance_clock(super::FailedPresents::FIRST_PAUSE);
+        cx.run_until_parked();
+        assert!(
+            test_window.frame_scheduled(),
+            "the end of the pause must ask for a frame"
+        );
+        assert!(test_window.frame_wake_count() > wakes);
+
+        assert!(test_window.simulate_scheduled_frame());
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(!window.needs_present.get(), "the second try was drawn");
+        })
+        .unwrap();
     }
 
     #[gpui::test]

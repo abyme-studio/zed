@@ -234,8 +234,9 @@ mod mailbox {
                     }
                 }
                 // Metal already attempted this frame. Don't pay a second timeout
-                // during a transaction or keep retrying a static scene every tick.
-                // The last image remains visible until the next invalidation.
+                // during a transaction. The draw reports a failure, so GPUI keeps
+                // the scene pending and tries it again after a pause; until then
+                // the last image remains visible.
                 State::Complete { drawable: None, .. } => Acquired::Failed,
                 State::Queued { .. } => Acquired::Synchronous,
                 State::Idle | State::Acquiring { .. } => {
