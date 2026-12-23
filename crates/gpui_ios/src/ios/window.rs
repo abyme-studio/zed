@@ -1076,8 +1076,9 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
+        gpui::DrawOutcome::Presented
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

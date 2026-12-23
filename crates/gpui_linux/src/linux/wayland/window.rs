@@ -2047,11 +2047,11 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {
-            return;
+            return gpui::DrawOutcome::Presented;
         };
 
         if renderer.device_lost() {
@@ -2073,7 +2073,7 @@ impl PlatformWindow for WaylandWindow {
             }
 
             state.redraw_requested = true;
-            return;
+            return gpui::DrawOutcome::Presented;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
@@ -2093,6 +2093,7 @@ impl PlatformWindow for WaylandWindow {
         if renderer.needs_redraw() {
             state.redraw_requested = true;
         }
+        gpui::DrawOutcome::Presented
     }
 
     fn schedule_frame(&self) {

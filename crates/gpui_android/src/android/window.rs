@@ -515,13 +515,14 @@ impl PlatformWindow for AndroidWindow {
         self.0.appearance_changed_callback.set(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if !self.0.has_surface() {
-            return;
+            return gpui::DrawOutcome::Presented;
         }
         if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
             renderer.draw(scene);
         }
+        gpui::DrawOutcome::Presented
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
