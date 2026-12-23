@@ -12,6 +12,11 @@ workspace = true
 path = "src/gpui_macos.rs"
 doctest = false
 
+[[test]]
+name = "display_link"
+path = "tests/display_link.rs"
+harness = false
+
 [features]
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "gpui_apple/bench-support"]
