@@ -488,12 +488,15 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
+            // After repeated GPU errors the renderer clears its atlas, and a
+            // scene built before that would be drawn without its glyphs.
+            let force_render = this.state.borrow_mut().renderer.needs_redraw();
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
                     callback(RequestFrameOptions {
                         require_presentation: false,
-                        force_render: false,
+                        force_render,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
