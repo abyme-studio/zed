@@ -1803,15 +1803,19 @@ impl PlatformWindow for X11Window {
             }
 
             inner.force_render_after_recovery = true;
-            return gpui::DrawOutcome::Presented;
+            return gpui::DrawOutcome::Failed;
         }
 
-        renderer.draw(scene);
+        let drew = renderer.draw(scene);
 
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
         }
-        gpui::DrawOutcome::Presented
+        if drew {
+            gpui::DrawOutcome::Presented
+        } else {
+            gpui::DrawOutcome::Failed
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

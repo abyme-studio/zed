@@ -1056,8 +1056,11 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
-        gpui::DrawOutcome::Presented
+        if self.inner.state.borrow_mut().renderer.draw(scene) {
+            gpui::DrawOutcome::Presented
+        } else {
+            gpui::DrawOutcome::Failed
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

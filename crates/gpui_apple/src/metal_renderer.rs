@@ -486,24 +486,28 @@ impl MetalRenderer {
         // nothing to do
     }
 
-    pub fn draw(&mut self, scene: &Scene) {
-        self.draw_with_drawable(scene, None);
+    /// Draw into the layer's next drawable and present it. Returns whether it did.
+    #[must_use]
+    pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_with_drawable(scene, None)
     }
 
     /// Draw into a drawable acquired in advance from this renderer's layer,
-    /// or acquire one synchronously when `None` is passed.
+    /// or acquire one synchronously when `None` is passed. Returns whether the
+    /// scene was drawn and handed to Metal for presentation.
+    #[must_use]
     pub fn draw_with_drawable(
         &mut self,
         scene: &Scene,
         acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
-    ) {
+    ) -> bool {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return false;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -524,7 +528,7 @@ impl MetalRenderer {
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
             );
-            return;
+            return false;
         };
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
@@ -538,7 +542,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return false;
             }
         };
 
@@ -550,6 +554,7 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+        true
     }
 
     fn render_frame(
@@ -1968,6 +1973,16 @@ mod tests {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn draw_says_whether_it_drew() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        // A layer with no size has no drawable to give.
+        assert!(!renderer.draw(&Scene::default()));
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        assert!(renderer.draw(&Scene::default()));
         Ok(())
     }
 

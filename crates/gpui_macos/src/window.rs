@@ -2207,32 +2207,40 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         let mut this = self.0.lock();
-        let acquired = if let Some(view_link) = &self.2 {
-            let result = this
-                .drawable
-                .for_draw(&this.renderer, &this.background_executor);
-            if matches!(result, Acquired::Pending) {
-                drop(this);
+        let acquired = if self.2.is_some() {
+            let MacWindowState {
+                drawable,
+                renderer,
+                background_executor,
+                ..
+            } = &*this;
+            drawable.for_draw(renderer, background_executor)
+        } else {
+            Acquired::Synchronous
+        };
+        let drawable = match acquired {
+            Acquired::Drawable(drawable) => Some(drawable),
+            Acquired::Synchronous => None,
+            Acquired::Pending => {
                 log::trace!("no drawable ready, deferring presentation");
                 return gpui::DrawOutcome::Deferred;
             }
-            if !matches!(result, Acquired::Failed) {
-                view_link.did_present();
+            Acquired::Failed => {
+                log::error!("failed to retrieve next drawable");
+                return gpui::DrawOutcome::Failed;
             }
-            result
-        } else {
-            Acquired::Synchronous
         };
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        match acquired {
-            Acquired::Drawable(drawable) => this.renderer.draw_with_drawable(scene, Some(drawable)),
-            Acquired::Synchronous => this.renderer.draw(scene),
-            Acquired::Failed => log::error!("failed to retrieve next drawable"),
-            Acquired::Pending => unreachable!("deferred above"),
+        if !this.renderer.draw_with_drawable(scene, drawable) {
+            // The native views stay where the picture on screen has them.
+            return gpui::DrawOutcome::Failed;
         }
         drop(this);
+        if let Some(view_link) = &self.2 {
+            view_link.did_present();
+        }
         native_views::apply_layout(&self.0, native_view_layout);
         gpui::DrawOutcome::Presented
     }

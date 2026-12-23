@@ -1325,6 +1325,8 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    failed_presents: Rc<FailedPresents>,
+    present_retry_timer: Option<Task<()>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1386,6 +1388,36 @@ pub(crate) struct InputRateTracker {
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
 /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
+/// Presentations of the rendered scene that failed in a row.
+///
+/// A platform that delivers a frame request every refresh would otherwise have
+/// a scene that can never be drawn tried again at the full frame rate.
+#[derive(Default)]
+struct FailedPresents {
+    count: Cell<u32>,
+    /// Whether the pause after the last failure still runs. Until it ends, a
+    /// scene that is only waiting to be shown again asks for no frame.
+    pausing: Cell<bool>,
+}
+
+impl FailedPresents {
+    const FIRST_PAUSE: Duration = Duration::from_millis(16);
+    const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+    /// Counts a failure and returns how long to wait before the next try.
+    fn fail(&self) -> Duration {
+        let earlier = self.count.get();
+        self.count.set(earlier.saturating_add(1));
+        self.pausing.set(true);
+        (Self::FIRST_PAUSE * (1 << earlier.min(6))).min(Self::LONGEST_PAUSE)
+    }
+
+    fn reset(&self) {
+        self.count.set(0);
+        self.pausing.set(false);
+    }
+}
+
 #[derive(Default)]
 struct FramePacer {
     last_frame: Option<Instant>,
@@ -1783,6 +1815,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let failed_presents = Rc::new(FailedPresents::default());
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
@@ -1949,6 +1982,8 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let failed_presents = failed_presents.clone();
+            let present_is_due = move || needs_present.get() && !failed_presents.pausing.get();
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
@@ -2013,7 +2048,7 @@ impl Window {
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
-                    || needs_present.get()
+                    || present_is_due()
                     || high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
@@ -2022,7 +2057,7 @@ impl Window {
                 // deferred while waiting for a drawable) bypasses throttling so
                 // it reaches the screen as soon as the platform can present it.
                 let should_throttle =
-                    !request_frame_options.require_presentation && !needs_present.get();
+                    !request_frame_options.require_presentation && !present_is_due();
                 let inactive_without_high_rate_input =
                     should_throttle && !active.get() && !high_rate_input;
                 let (thermal_state, power_mode) =
@@ -2104,7 +2139,7 @@ impl Window {
 
                 let should_draw = invalidator.is_dirty() || force_render;
                 let should_present = request_frame_options.require_presentation
-                    || needs_present.get()
+                    || present_is_due()
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
                 let mut draw_outcome = None;
@@ -2123,7 +2158,7 @@ impl Window {
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
-                                draw_outcome = Some(window.present());
+                                draw_outcome = Some(window.present(cx));
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2141,7 +2176,7 @@ impl Window {
                         handle
                             .update(&mut cx, |_, window, cx| {
                                 window.advance_scene_animations(cx);
-                                draw_outcome = Some(window.present());
+                                draw_outcome = Some(window.present(cx));
                             })
                             .with_context(|| {
                                 format!("presenting frame for window {:?}", handle.window_id())
@@ -2155,7 +2190,7 @@ impl Window {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
-                            || window.needs_present.get()
+                            || present_is_due()
                         {
                             window.platform_window.schedule_frame();
                         }
@@ -2176,12 +2211,14 @@ impl Window {
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
                     || scene_animation_interval.get().is_some()
-                    || needs_present.get()
+                    || present_is_due()
                 {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
-                if !should_draw && !matches!(draw_outcome, Some(crate::DrawOutcome::Deferred)) {
+                if !should_draw
+                    && matches!(draw_outcome, None | Some(crate::DrawOutcome::Presented))
+                {
                     profiler::journal::record_frame_skipped(
                         window_id,
                         Instant::now(),
@@ -2535,6 +2572,8 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            failed_presents,
+            present_retry_timer: None,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -4175,6 +4214,8 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        // A new scene is tried at once, however the last one failed.
+        self.failed_presents.pausing.set(false);
 
         #[cfg(feature = "profiler")]
         {
@@ -4212,7 +4253,7 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&mut self) -> crate::DrawOutcome {
+    fn present(&mut self, cx: &App) -> crate::DrawOutcome {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
@@ -4228,15 +4269,29 @@ impl Window {
                     !self.next_frame_callbacks.borrow().is_empty(),
                 );
                 self.needs_present.set(false);
+                self.failed_presents.reset();
+                self.present_retry_timer = None;
                 profiling::finish_frame!();
             }
-            crate::DrawOutcome::Deferred => {
+            crate::DrawOutcome::Deferred | crate::DrawOutcome::Failed => {
                 #[cfg(feature = "profiler")]
                 profiler::journal::record_presentation_deferred(
                     self.handle.window_id(),
                     Instant::now(),
                 );
                 self.needs_present.set(true);
+                if outcome == crate::DrawOutcome::Failed {
+                    let pause = self.failed_presents.fail();
+                    self.present_retry_timer = Some(self.spawn(cx, async move |cx| {
+                        cx.background_executor().timer(pause).await;
+                        cx.update(|window, _| {
+                            window.failed_presents.pausing.set(false);
+                            window.platform_window.schedule_frame();
+                            window.invalidator.wake_platform();
+                        })
+                        .ok();
+                    }));
+                }
             }
         }
         outcome
@@ -4244,9 +4299,9 @@ impl Window {
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
     #[cfg(all(test, feature = "profiler"))]
-    pub fn present_if_needed(&mut self) {
+    pub fn present_if_needed(&mut self, cx: &App) {
         if self.needs_present.get() {
-            self.present();
+            self.present(cx);
         }
     }
 
@@ -9153,6 +9208,109 @@ mod tests {
         // Tick 3 without invalidation stays idle.
         request_frame(false);
         assert_eq!(platform_window.draw_count(), draw_calls + 2);
+    }
+
+    /// A renderer whose first frames fail, and how often it was asked for one.
+    struct FailingRenderer {
+        failures_left: Rc<Cell<usize>>,
+        attempts: Rc<Cell<usize>>,
+    }
+
+    impl crate::PlatformHeadlessRenderer for FailingRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            _: &crate::Scene,
+            _: crate::Size<crate::DevicePixels>,
+        ) -> anyhow::Result<image::RgbaImage> {
+            anyhow::bail!("draws no image")
+        }
+
+        fn render_scene(
+            &mut self,
+            _: &crate::Scene,
+            _: crate::Size<crate::DevicePixels>,
+        ) -> anyhow::Result<()> {
+            self.attempts.set(self.attempts.get() + 1);
+            if let Some(left) = self.failures_left.get().checked_sub(1) {
+                self.failures_left.set(left);
+                anyhow::bail!("no drawable");
+            }
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> std::sync::Arc<dyn crate::PlatformAtlas> {
+            std::sync::Arc::new(crate::HeadlessAtlas::default())
+        }
+    }
+
+    /// Opens a window on a [`FailingRenderer`] and delivers a frame request every
+    /// refresh for `refreshes`, with nothing else asking for a frame. Returns how
+    /// often the scene was tried, and whether it is still waiting to be shown.
+    fn present_with_failures(failures: usize, refreshes: usize) -> (usize, bool) {
+        let attempts = Rc::new(Cell::new(0));
+        let failures_left = Rc::new(Cell::new(failures));
+        let mut cx = crate::HeadlessAppContext::with_platform(
+            std::sync::Arc::new(crate::NoopTextSystem),
+            std::sync::Arc::new(()),
+            {
+                let (failures_left, attempts) = (failures_left.clone(), attempts.clone());
+                move || {
+                    Ok(Some(Box::new(FailingRenderer {
+                        failures_left: failures_left.clone(),
+                        attempts: attempts.clone(),
+                    })
+                        as Box<dyn crate::PlatformHeadlessRenderer>))
+                }
+            },
+        );
+        cx.update(|cx| cx.mode = crate::app::GpuiMode::Production);
+        let window = cx
+            .open_window(size(px(100.), px(100.)), |_, cx| cx.new(|_| EmptyView))
+            .expect("open a window");
+        let platform_window = cx
+            .update_window(window.into(), |_, window, _| {
+                window
+                    .platform_window
+                    .as_test()
+                    .expect("a test window")
+                    .clone()
+            })
+            .expect("the window is open");
+        platform_window.simulate_active_status_change(true);
+        for _ in 0..refreshes {
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+            cx.advance_clock(Duration::from_millis(8));
+        }
+        let waiting = cx
+            .update_window(window.into(), |_, window, _| window.needs_present.get())
+            .expect("the window is open");
+        (attempts.get(), waiting)
+    }
+
+    #[test]
+    fn test_scene_the_renderer_failed_to_draw_is_presented_again() {
+        assert_eq!(
+            present_with_failures(0, 125),
+            (1, false),
+            "a scene that was drawn is not drawn again"
+        );
+        assert_eq!(
+            present_with_failures(1, 125),
+            (2, false),
+            "a scene that failed is tried again, and then no more"
+        );
+    }
+
+    #[test]
+    fn test_scene_that_always_fails_is_not_retried_every_refresh() {
+        // 5 s of refreshes at 125 Hz: pauses of 16, 32, 64, 128, 256 and 512 ms,
+        // then one try a second.
+        let (attempts, waiting) = present_with_failures(usize::MAX, 625);
+        assert!(waiting, "the scene still waits to be shown");
+        assert!(
+            (8..=12).contains(&attempts),
+            "tried {attempts} times in 5 s"
+        );
     }
 
     #[cfg(feature = "profiler")]

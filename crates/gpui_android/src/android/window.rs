@@ -516,13 +516,9 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        if !self.0.has_surface() {
-            return gpui::DrawOutcome::Presented;
-        }
-        if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
-            renderer.draw(scene);
-        }
-        gpui::DrawOutcome::Presented
+        let drew = self.0.has_surface()
+            && self.0.renderer.borrow_mut().as_mut().is_some_and(|renderer| renderer.draw(scene));
+        if drew { gpui::DrawOutcome::Presented } else { gpui::DrawOutcome::Failed }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

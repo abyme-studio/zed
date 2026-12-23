@@ -1077,8 +1077,11 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        self.renderer.lock().draw(scene);
-        gpui::DrawOutcome::Presented
+        if self.renderer.lock().draw(scene) {
+            gpui::DrawOutcome::Presented
+        } else {
+            gpui::DrawOutcome::Failed
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

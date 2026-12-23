@@ -1040,8 +1040,10 @@ impl PlatformWindow for WindowsWindow {
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
-        gpui::DrawOutcome::Presented
+            .log_err()
+            .map_or(gpui::DrawOutcome::Failed, |()| {
+                gpui::DrawOutcome::Presented
+            })
     }
 
     #[cfg(feature = "test-support")]

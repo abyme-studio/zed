@@ -1289,6 +1289,10 @@ pub enum DrawOutcome {
     /// was ready). GPUI keeps the built scene pending and retries on a later
     /// frame request.
     Deferred,
+    /// The scene did not reach the screen: no drawable could be had, or the
+    /// renderer could not draw it. GPUI keeps the built scene pending and tries
+    /// again after a pause that grows with each failure in a row.
+    Failed,
 }
 
 #[expect(missing_docs)]
