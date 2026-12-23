@@ -487,6 +487,16 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_with_drawable(scene, None);
+    }
+
+    /// Draw into a drawable acquired in advance from this renderer's layer,
+    /// or acquire one synchronously when `None` is passed.
+    pub fn draw_with_drawable(
+        &mut self,
+        scene: &Scene,
+        acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    ) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -503,7 +513,13 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
-        let Some(drawable) = layer.nextDrawable() else {
+        debug_assert!(
+            acquired
+                .as_ref()
+                .is_none_or(|drawable| std::ptr::eq(&*drawable.layer(), &*layer)),
+            "drawable must come from this renderer's layer"
+        );
+        let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
