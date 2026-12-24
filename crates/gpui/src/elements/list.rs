@@ -738,6 +738,16 @@ impl ListState {
         None
     }
 
+    /// The size of the given item as last laid out, wherever it is against the viewport:
+    /// an item measured in the overdraw has one, and an item that has not been measured,
+    /// or whose measurement is provisional, has none.
+    pub fn size_for_item(&self, ix: usize) -> Option<Size<Pixels>> {
+        let state = &*self.0.borrow();
+        let mut cursor = state.items.cursor::<Count>(());
+        cursor.seek(&Count(ix), Bias::Right);
+        cursor.item()?.size()
+    }
+
     /// Call this method when the user starts dragging the scrollbar.
     ///
     /// This will prevent the height reported to the scrollbar from changing during the drag
@@ -2182,6 +2192,33 @@ mod test {
             view.into_any_element()
         });
         assert_eq!(state.max_offset_for_scrollbar().y, px(300.));
+    }
+
+    #[gpui::test]
+    fn test_size_for_item_above_the_viewport_and_at_the_end(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Bottom, px(40.));
+        state.set_follow_mode(FollowMode::Tail);
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |ix, _, _| {
+                    div().h(px(20. + ix as f32)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(80.)), |_, cx| {
+            cx.new(|_| TestView(state.clone())).into_any_element()
+        });
+
+        assert_eq!(state.size_for_item(19).map(|size| size.height), Some(px(39.)));
+        // Above the viewport, measured in the overdraw alone.
+        assert_eq!(state.size_for_item(16).map(|size| size.height), Some(px(36.)));
+        assert_eq!(state.size_for_item(0), None);
+        assert_eq!(state.size_for_item(20), None);
     }
 
     #[gpui::test]
