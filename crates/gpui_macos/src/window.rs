@@ -3925,7 +3925,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     lock.request_frame_callback = Some(callback);
     // Acquire at most one frame ahead, and only while GPUI wants another frame.
     // Without that demand, return the drawable so a window that went idle
-    // doesn't hold one of the layer's three.
+    // doesn't hold one of the layer's few.
     if frames.has_pending_wake() {
         lock.drawable.prefetch(
             lock.renderer.layer().expect("window renderer has a layer"),

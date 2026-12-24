@@ -154,6 +154,20 @@ pub struct MetalRenderer {
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
+/// How many pictures a layer holds at once: the one shown, and those drawn and not yet shown.
+///
+/// Two on the Mac. With three, one late picture leaves every later one waiting behind it, shown a
+/// refresh late until a refresh is missed: beside a view that changes at every refresh the line stood
+/// for whole runs, and a letter typed took 71 ms to be seen where it takes 60 with two (57.5 and 45
+/// with abyme's echo; 124 letters each in a VM at 60 Hz, 2026-12-24). With two there is no room for
+/// a line. What it costs: a picture that keeps the GPU past a refresh costs the next one its turn,
+/// where a third would have covered it. No new picture went without in those runs, scrolling
+/// included. Not measured at 120 Hz, nor on a phone, which keeps three.
+#[cfg(target_os = "macos")]
+const MAXIMUM_DRAWABLES: usize = 2;
+#[cfg(not(target_os = "macos"))]
+const MAXIMUM_DRAWABLES: usize = 3;
+
 impl MetalRenderer {
     /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
     pub fn new(
@@ -201,7 +215,7 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(MAXIMUM_DRAWABLES);
         // Allow texture reading for visual tests and UI automation screenshots
         // (captures without ScreenCaptureKit). Only debug builds pay the
         // presentation cost, even when `test-support` is compiled in.
