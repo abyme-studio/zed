@@ -329,6 +329,7 @@ impl<'a> ShapedLineCursor<'a> {
                             is_replaced: glyph.is_replaced,
                         })
                         .collect(),
+                    font_size: run.font_size,
                 });
             }
             if let Some(glyph) = run.glyphs.get(self.glyph_index) {
@@ -597,7 +598,8 @@ fn paint_line(
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
         for (run_ix, run) in layout.runs.iter().enumerate() {
-            max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            let font_size = run.font_size.unwrap_or(layout.font_size);
+            max_glyph_size = text_system.bounding_box(run.font_id, font_size).size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
@@ -781,14 +783,14 @@ fn paint_line(
                                 glyph_origin + baseline_offset + vertical_offset,
                                 run.font_id,
                                 glyph.id,
-                                layout.font_size,
+                                font_size,
                             )?;
                         } else {
                             window.paint_glyph(
                                 glyph_origin + baseline_offset + vertical_offset,
                                 run.font_id,
                                 glyph.id,
-                                layout.font_size,
+                                font_size,
                                 color,
                             )?;
                         }
@@ -878,7 +880,8 @@ fn paint_line_background(
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
         for (run_ix, run) in layout.runs.iter().enumerate() {
-            max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            let font_size = run.font_size.unwrap_or(layout.font_size);
+            max_glyph_size = text_system.bounding_box(run.font_id, font_size).size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
@@ -1064,6 +1067,7 @@ mod tests {
                 runs: vec![ShapedRun {
                     font_id: FontId(0),
                     glyphs: shaped_glyphs,
+                    font_size: None,
                 }],
                 len: text.len(),
             }),
@@ -1473,6 +1477,7 @@ mod tests {
                                 is_replaced: false,
                             },
                         ],
+                        font_size: None,
                     },
                     ShapedRun {
                         font_id: FontId(1),
@@ -1499,6 +1504,7 @@ mod tests {
                                 is_replaced: false,
                             },
                         ],
+                        font_size: None,
                     },
                 ],
                 len: 6,
@@ -1725,6 +1731,7 @@ mod tests {
                                 is_replaced: false,
                             },
                         ],
+                        font_size: None,
                     },
                     ShapedRun {
                         font_id: FontId(8),
@@ -1744,6 +1751,7 @@ mod tests {
                                 is_replaced: false,
                             },
                         ],
+                        font_size: None,
                     },
                 ],
                 len: 10,
@@ -1983,6 +1991,7 @@ mod tests {
                             is_replaced: false,
                         },
                     ],
+                    font_size: None,
                 }],
                 len: 5,
             }),
@@ -2102,6 +2111,7 @@ mod tests {
                     underline: Some(underline_style),
                     strikethrough: None,
                     letter_spacing: None,
+                    font_size: None,
                 }];
                 let inline_objects = [InlineObject {
                     range: 1..4,

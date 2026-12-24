@@ -524,6 +524,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
             letter_spacing: None,
+            font_size: None,
         };
         let runs = if let Some(marked_range) = input.marked_range.as_ref() {
             vec![

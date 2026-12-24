@@ -1232,6 +1232,7 @@ fn shaped_width(
         underline: None,
         strikethrough: None,
         letter_spacing: None,
+        font_size: None,
     };
     window
         .text_system()

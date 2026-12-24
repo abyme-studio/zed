@@ -850,11 +850,16 @@ impl CosmicTextSystemState {
                 continue;
             };
 
-            let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            let primary_attrs = sized(
+                properties.attributes(run.font_id, &properties.primary_family_name),
+                run.font_size,
+            );
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    sized(properties.attributes(*font_id, family_name), run.font_size)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
@@ -961,8 +966,8 @@ impl CosmicTextSystemState {
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
                 position: point(
-                    (glyph.x + glyph.x_offset * f32::from(font_size)).into(),
-                    (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
+                    (glyph.x + glyph.x_offset * glyph.font_size).into(),
+                    (glyph.y - glyph.y_offset * glyph.font_size).into(),
                 ),
                 index: glyph.start,
                 is_emoji,
@@ -978,6 +983,7 @@ impl CosmicTextSystemState {
                 runs.push(ShapedRun {
                     font_id,
                     glyphs: vec![shaped_glyph],
+                    font_size: None,
                 });
             }
         }
@@ -1087,6 +1093,14 @@ fn contains_paragraph_separator(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(is_paragraph_separator)
 }
 
+/// `attrs` at a run's own letter size, where it has one.
+fn sized(attrs: Attrs<'_>, font_size: Option<Pixels>) -> Attrs<'_> {
+    let Some(font_size) = font_size.map(f32::from) else {
+        return attrs;
+    };
+    attrs.metrics(cosmic_text::Metrics::new(font_size, font_size))
+}
+
 fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
     let mut clipped = SmallVec::new();
     let mut offs = 0;
@@ -1106,6 +1120,7 @@ fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontR
                 len: end - start,
                 font_id: run.font_id,
                 letter_spacing: run.letter_spacing,
+                font_size: run.font_size,
             });
         }
     }
@@ -1521,6 +1536,7 @@ mod tests {
             len: text.len(),
             font_id,
             letter_spacing: None,
+            font_size: None,
         }];
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
     }
@@ -1617,6 +1633,7 @@ mod tests {
             len: text.len(),
             font_id,
             letter_spacing: None,
+            font_size: None,
         }];
 
         let missing_glyphs = text_system
@@ -1747,11 +1764,13 @@ mod tests {
                 len: "ab\u{001c}\u{05d0}".len(),
                 font_id,
                 letter_spacing: None,
+                font_size: None,
             },
             FontRun {
                 len: "\u{05d1}".len(),
                 font_id,
                 letter_spacing: None,
+                font_size: None,
             },
         ];
         let layout = text_system.layout_line(text, gpui::px(14.0), &runs);
@@ -1850,11 +1869,13 @@ mod tests {
                 len: 3,
                 font_id: fid(1),
                 letter_spacing: None,
+                font_size: None,
             },
             FontRun {
                 len: 4,
                 font_id: fid(2),
                 letter_spacing: None,
+                font_size: None,
             },
         ];
 
@@ -1866,11 +1887,13 @@ mod tests {
                     len: 1,
                     font_id: fid(1),
                     letter_spacing: None,
+                    font_size: None,
                 },
                 FontRun {
                     len: 2,
                     font_id: fid(2),
                     letter_spacing: None,
+                    font_size: None,
                 },
             ]
         );
@@ -1880,6 +1903,7 @@ mod tests {
                 len: 4,
                 font_id: fid(2),
                 letter_spacing: None,
+                font_size: None,
             }]
         );
         assert!(clip_font_runs(&runs, 5..5).is_empty());

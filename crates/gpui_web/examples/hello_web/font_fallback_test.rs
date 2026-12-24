@@ -35,6 +35,7 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
         len: text.len(),
         font_id,
         letter_spacing: None,
+        font_size: None,
     }];
     let layout = text_system.layout_line(text, px(24.), &runs);
     assert!(
@@ -70,6 +71,7 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
                 len: text.len(),
                 font_id,
                 letter_spacing: None,
+                font_size: None,
             }],
         );
         let glyphs = layout
@@ -104,6 +106,7 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
             len: bundled.len(),
             font_id,
             letter_spacing: None,
+            font_size: None,
         }],
     );
     for run in &layout.runs {

@@ -788,6 +788,7 @@ impl TextStyle {
             underline: self.underline,
             strikethrough: self.strikethrough,
             letter_spacing: self.letter_spacing,
+            font_size: None,
         }
     }
 

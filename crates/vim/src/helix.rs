@@ -1365,6 +1365,7 @@ impl Vim {
                 underline: None,
                 strikethrough: None,
                 letter_spacing: None,
+                font_size: None,
             };
 
             text_system.layout_line(text, font_size, &[run], None).width

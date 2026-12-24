@@ -410,6 +410,7 @@ impl Element for EditorText {
                 underline: None,
                 strikethrough: None,
                 letter_spacing: None,
+                font_size: None,
             };
             vec![
                 window
@@ -429,6 +430,7 @@ impl Element for EditorText {
                         underline: None,
                         strikethrough: None,
                         letter_spacing: None,
+                        font_size: None,
                     };
                     window
                         .text_system()

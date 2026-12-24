@@ -424,6 +424,7 @@ impl TextSystem {
                     len: buffer.len(),
                     font_id,
                     letter_spacing: None,
+                    font_size: None,
                 }],
             )
             .width
@@ -861,6 +862,7 @@ impl WindowTextSystem {
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && font_run.letter_spacing == run.letter_spacing
+                    && font_run.font_size == run.font_size
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
@@ -869,6 +871,7 @@ impl WindowTextSystem {
                         len: run_len_within_line,
                         font_id,
                         letter_spacing: run.letter_spacing,
+                        font_size: run.font_size,
                     });
                 }
 
@@ -1056,6 +1059,7 @@ impl WindowTextSystem {
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && font_run.letter_spacing == run.letter_spacing
+                && font_run.font_size == run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -1064,6 +1068,7 @@ impl WindowTextSystem {
                     len: run.len,
                     font_id,
                     letter_spacing: run.letter_spacing,
+                    font_size: run.font_size,
                 });
             }
         }
@@ -1083,6 +1088,7 @@ impl WindowTextSystem {
                     len: buffer.len(),
                     font_id,
                     letter_spacing: None,
+                    font_size: None,
                 }],
                 None,
             )
@@ -1254,6 +1260,9 @@ pub struct TextRun {
     pub strikethrough: Option<StrikethroughStyle>,
     /// Extra space added after each character, in pixels (if any)
     pub letter_spacing: Option<Pixels>,
+    /// The size of the run's letters, where it is not the text's own. They stand on
+    /// the line's one baseline.
+    pub font_size: Option<Pixels>,
 }
 
 #[cfg(all(target_os = "macos", test))]

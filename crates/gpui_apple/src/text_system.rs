@@ -691,6 +691,7 @@ impl AppleTextSystemState {
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
                 let font = &self.fonts[run.font_id.0];
+                let font_size = run.font_size.unwrap_or(font_size);
 
                 let font_metrics = font.metrics();
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
@@ -735,6 +736,7 @@ impl AppleTextSystemState {
                     runs.push(ShapedRun {
                         font_id,
                         glyphs: Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0)),
+                        font_size: None,
                     });
                     &mut runs.last_mut().unwrap().glyphs
                 }
@@ -982,6 +984,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn test_a_run_is_shaped_at_its_own_size() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let run = |len, font_size| FontRun {
+            font_id,
+            len,
+            letter_spacing: None,
+            font_size,
+        };
+        let width = |runs: &[FontRun], size| fonts.layout_line("mmmm", px(size), runs).width;
+
+        let small = width(&[run(4, None)], 10.);
+        assert!((width(&[run(4, Some(px(10.)))], 20.) - small).abs() < px(0.01));
+
+        let large = width(&[run(4, None)], 20.);
+        let mixed = width(&[run(2, None), run(2, Some(px(10.)))], 20.);
+        assert!((mixed - (large + small) / 2.).abs() < px(0.01));
+    }
+
+    #[test]
     fn test_reload_family_with_features_and_fallbacks() {
         let fonts = AppleTextSystem::new();
         let mut font = font("Helvetica");
@@ -999,6 +1021,7 @@ mod tests {
                 font_id: configured_id,
                 len: 6,
                 letter_spacing: None,
+                font_size: None,
             }],
         );
         assert_eq!(layout.len, 6);
@@ -1036,6 +1059,7 @@ mod tests {
                     font_id,
                     len: text.len(),
                     letter_spacing: None,
+                    font_size: None,
                 }],
             );
             assert_eq!(f32::from(layout.width), width, "{size} px");
@@ -1049,11 +1073,13 @@ mod tests {
                         font_id,
                         len: bom.len(),
                         letter_spacing: None,
+                        font_size: None,
                     },
                     FontRun {
                         font_id,
                         len: text.len(),
                         letter_spacing: None,
+                        font_size: None,
                     },
                 ],
             );
@@ -1074,7 +1100,12 @@ mod tests {
         let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
             let runs = runs
                 .iter()
-                .map(|&(font_id, len)| FontRun { font_id, len, letter_spacing: None })
+                .map(|&(font_id, len)| FontRun {
+                    font_id,
+                    len,
+                    letter_spacing: None,
+                    font_size: None,
+                })
                 .collect::<Vec<_>>();
             fonts
                 .layout_line(text, px(16.), &runs)
@@ -1137,6 +1168,7 @@ mod tests {
             font_id,
             len: line.len(),
             letter_spacing: None,
+            font_size: None,
         };
 
         let layout = fonts.layout_line(line, px(16.), &[style]);
@@ -1159,11 +1191,13 @@ mod tests {
                 len: "\u{feff}".len(),
                 font_id,
                 letter_spacing: None,
+                font_size: None,
             },
             FontRun {
                 len: "ab".len(),
                 font_id,
                 letter_spacing: None,
+                font_size: None,
             },
         ];
         let layout = fonts.layout_line(line, px(16.), font_runs);
@@ -1182,8 +1216,18 @@ mod tests {
 
         let text = "hello world";
         let font_runs = &[
-            FontRun { font_id, len: 5, letter_spacing: None }, // "hello"
-            FontRun { font_id, len: 6, letter_spacing: None }, // " world"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: None,
+                font_size: None,
+            }, // "hello"
+            FontRun {
+                font_id,
+                len: 6,
+                letter_spacing: None,
+                font_size: None,
+            }, // " world"
         ];
 
         let layout = fonts.layout_line(text, px(16.), font_runs);
@@ -1203,12 +1247,18 @@ mod tests {
         // Test with different font runs - should not insert ZWNJ
         let font_id2 = fonts.font_id(&font("Times")).unwrap_or(font_id);
         let font_runs_different = &[
-            FontRun { font_id, len: 5, letter_spacing: None }, // "hello"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: None,
+                font_size: None,
+            }, // "hello"
             // " world"
             FontRun {
                 font_id: font_id2,
                 len: 6,
                 letter_spacing: None,
+                font_size: None,
             },
         ];
 
@@ -1233,15 +1283,35 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
 
         let text = "hello";
-        let font_runs = &[FontRun { font_id, len: 5, letter_spacing: None }];
+        let font_runs = &[FontRun {
+            font_id,
+            len: 5,
+            letter_spacing: None,
+            font_size: None,
+        }];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());
 
         let text = "abc";
         let font_runs = &[
-            FontRun { font_id, len: 1, letter_spacing: None }, // "a"
-            FontRun { font_id, len: 1, letter_spacing: None }, // "b"
-            FontRun { font_id, len: 1, letter_spacing: None }, // "c"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: None,
+                font_size: None,
+            }, // "a"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: None,
+                font_size: None,
+            }, // "b"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: None,
+                font_size: None,
+            }, // "c"
         ];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());

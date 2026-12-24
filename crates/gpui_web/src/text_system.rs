@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, ensure};
 use gpui::{
     Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle, GlyphId, Hsla, LineLayout,
     MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, point, px, size,
+    SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, font_size_at, point, px, size,
 };
 use gpui_wgpu::CosmicTextSystem;
 use parking_lot::RwLock;
@@ -217,7 +217,7 @@ impl WebTextSystem {
                     candidate.font_id,
                     text,
                     candidate.color,
-                    layout.font_size,
+                    font_size_at(font_runs, candidate.source.start).unwrap_or(layout.font_size),
                 )?;
                 Ok(Replacement {
                     glyph_range: glyphs.range,
@@ -407,6 +407,7 @@ impl PlatformTextSystem for WebTextSystem {
                             len: run.len,
                             font_id: self.native_font_id(run.font_id),
                             letter_spacing: run.letter_spacing,
+                            font_size: run.font_size,
                         })
                         .collect(),
                 )

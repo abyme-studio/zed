@@ -255,6 +255,7 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
                 underline: None,
                 strikethrough: None,
                 letter_spacing: None,
+                font_size: None,
             };
             let line = window
                 .text_system()

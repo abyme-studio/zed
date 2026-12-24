@@ -43,6 +43,8 @@ pub struct ShapedRun {
     pub font_id: FontId,
     /// The glyphs that make up this run
     pub glyphs: Vec<ShapedGlyph>,
+    /// The size of this run's glyphs, where it is not the line's.
+    pub font_size: Option<Pixels>,
 }
 
 /// A single glyph, ready to paint.
@@ -194,6 +196,7 @@ impl LineLayout {
                 left_runs.push(ShapedRun {
                     font_id: run.font_id,
                     glyphs: run.glyphs[..split_pos].to_vec(),
+                    font_size: run.font_size,
                 });
             }
 
@@ -211,6 +214,7 @@ impl LineLayout {
                 right_runs.push(ShapedRun {
                     font_id: run.font_id,
                     glyphs: right_glyphs,
+                    font_size: run.font_size,
                 });
             }
         }
@@ -1107,6 +1111,7 @@ impl LineLayoutCache {
                 )
             };
 
+            apply_font_sizes_to_layout(&mut layout, runs);
             apply_letter_spacing_to_layout(&mut layout, runs);
 
             if let Some(force_width) = force_width {
@@ -1156,6 +1161,45 @@ impl LineLayoutCache {
             .store(font_generation, Ordering::Release);
         font_generation
     }
+}
+
+// The platform shapers set a run at its own size, but may join its glyphs with those of a
+// neighbour in the same font, and say nothing of the size. Each shaped run is split where the
+// size changes and told its own, so every text system gets it the same way.
+fn apply_font_sizes_to_layout(layout: &mut LineLayout, runs: &[FontRun]) {
+    if runs.iter().all(|run| run.font_size.is_none()) {
+        return;
+    }
+
+    let mut shaped = Vec::with_capacity(layout.runs.len() + runs.len());
+    for run in layout.runs.drain(..) {
+        let font_id = run.font_id;
+        let mut split: Option<ShapedRun> = None;
+        for glyph in run.glyphs {
+            let font_size = font_size_at(runs, glyph.index);
+            match &mut split {
+                Some(split) if split.font_size == font_size => split.glyphs.push(glyph),
+                _ => shaped.extend(split.replace(ShapedRun {
+                    font_id,
+                    glyphs: vec![glyph],
+                    font_size,
+                })),
+            }
+        }
+        shaped.extend(split);
+    }
+    layout.runs = shaped;
+}
+
+/// The size `runs` give the character at a byte index, or none where it has the line's.
+pub fn font_size_at(runs: &[FontRun], index: usize) -> Option<Pixels> {
+    let mut end = 0;
+    runs.iter()
+        .find(|run| {
+            end += run.len;
+            index < end
+        })
+        .and_then(|run| run.font_size)
 }
 
 // Letter spacing adds its space after each character, as CSS `letter-spacing` does,
@@ -1291,6 +1335,8 @@ pub struct FontRun {
     pub font_id: FontId,
     /// Extra space added after each character of the run, applied after shaping.
     pub letter_spacing: Option<Pixels>,
+    /// The size of the run's letters, where it is not the line's.
+    pub font_size: Option<Pixels>,
 }
 
 trait AsCacheKeyRef {
@@ -1451,6 +1497,7 @@ fn shape_line_replacing_inline_objects(
                 len: shaping_end - shaping_start,
                 font_id: run.font_id,
                 letter_spacing: run.letter_spacing,
+                font_size: run.font_size,
             });
         }
         orig_offset = orig_end;
@@ -1545,6 +1592,7 @@ mod tests {
             runs: vec![ShapedRun {
                 font_id: FontId(0),
                 glyphs,
+                font_size: None,
             }],
             len: 0,
         }
@@ -1904,6 +1952,7 @@ mod tests {
                     },
                     glyph_at(80., 7),
                 ],
+                font_size: None,
             }],
             len: 8,
         });
@@ -2022,6 +2071,30 @@ mod tests {
     }
 
     #[test]
+    fn test_font_sizes_split_a_shaped_run_where_the_size_changes() {
+        let mut layout =
+            crate::PlatformTextSystem::layout_line(&NoopTextSystem::new(), "abcd", px(10.), &[]);
+        let run = |len, font_size| FontRun {
+            len,
+            font_id: FontId(0),
+            letter_spacing: None,
+            font_size,
+        };
+
+        apply_font_sizes_to_layout(
+            &mut layout,
+            &[run(1, None), run(2, Some(px(8.))), run(1, None)],
+        );
+
+        let runs: Vec<_> = layout
+            .runs
+            .iter()
+            .map(|run| (run.font_size, run.glyphs.len()))
+            .collect();
+        assert_eq!(runs, vec![(None, 1), (Some(px(8.)), 2), (None, 1)]);
+    }
+
+    #[test]
     fn letter_spacing_follows_each_character_and_moves_a_cluster_together() {
         // "ab" then "é" as two glyphs sharing index 2, the second run spaced wider.
         let mut layout = make_layout(vec![
@@ -2036,11 +2109,13 @@ mod tests {
                 len: 2,
                 font_id: FontId(0),
                 letter_spacing: Some(px(2.)),
+                font_size: None,
             },
             FontRun {
                 len: 3,
                 font_id: FontId(0),
                 letter_spacing: Some(px(5.)),
+                font_size: None,
             },
         ];
 
@@ -2059,6 +2134,7 @@ mod tests {
             len: 2,
             font_id: FontId(0),
             letter_spacing: None,
+            font_size: None,
         }];
 
         apply_letter_spacing_to_layout(&mut layout, &runs);

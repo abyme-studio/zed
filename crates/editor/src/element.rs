@@ -7565,6 +7565,7 @@ impl LineWithInvisibles {
                             underline: text_style.underline,
                             strikethrough: text_style.strikethrough,
                             letter_spacing: None,
+                            font_size: None,
                         };
 
                         let line_layout = window
@@ -7655,6 +7656,7 @@ impl LineWithInvisibles {
                             underline: text_style.underline,
                             strikethrough: text_style.strikethrough,
                             letter_spacing: None,
+                            font_size: None,
                         });
 
                         if let Some(severity) = highlighted_chunk.diagnostic_underline_severity {
@@ -7760,6 +7762,7 @@ impl LineWithInvisibles {
                         underline: text_run.underline,
                         strikethrough: text_run.strikethrough,
                         letter_spacing: None,
+                        font_size: None,
                     });
                     cursor_col = segment_start_col;
                 }
@@ -7775,6 +7778,7 @@ impl LineWithInvisibles {
                         underline: text_run.underline,
                         strikethrough: text_run.strikethrough,
                         letter_spacing: None,
+                        font_size: None,
                     });
                     cursor_col = segment_slice_end_col;
                 }
@@ -7792,6 +7796,7 @@ impl LineWithInvisibles {
                     underline: text_run.underline,
                     strikethrough: text_run.strikethrough,
                     letter_spacing: None,
+                    font_size: None,
                 });
             }
             line_col = run_end_col;

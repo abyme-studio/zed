@@ -292,6 +292,7 @@ impl Render for InlineObjectsBenchView {
                         underline: None,
                         strikethrough: None,
                         letter_spacing: None,
+                        font_size: None,
                     };
                     root = root.child(StyledText::new(text).with_runs(vec![run]));
                 }
@@ -305,6 +306,7 @@ impl Render for InlineObjectsBenchView {
                         underline: None,
                         strikethrough: None,
                         letter_spacing: None,
+                        font_size: None,
                     };
                     let objects = paragraph.inline_objects_variants[variant].clone();
                     let painted_objects = self.painted_objects.clone();
@@ -331,6 +333,7 @@ impl Render for InlineObjectsBenchView {
                                     underline: None,
                                     strikethrough: None,
                                     letter_spacing: None,
+                                    font_size: None,
                                 };
                                 row = row.child(StyledText::new(word.clone()).with_runs(vec![run]));
                             }
@@ -362,6 +365,7 @@ impl Render for InlineObjectsBenchView {
                                         underline: None,
                                         strikethrough: None,
                                         letter_spacing: None,
+                                        font_size: None,
                                     };
                                     row = row.child(
                                         div().flex().items_center().child(box_canvas).child(

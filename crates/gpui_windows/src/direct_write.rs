@@ -444,6 +444,7 @@ impl DirectWriteState {
                         len,
                         font_id: run.font_id,
                         letter_spacing: None,
+                        font_size: run.font_size,
                     });
                 }
                 remaining_bytes -= len;
@@ -509,7 +510,7 @@ impl DirectWriteState {
                         font_info.font_face.GetWeight(),
                         font_info.font_face.GetStyle(),
                         DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.as_f32(),
+                        first_run.font_size.unwrap_or(font_size).as_f32(),
                         &components.locale,
                     )?
                     .cast()?;
@@ -560,6 +561,7 @@ impl DirectWriteState {
                 utf16_offset += current_text_utf16_length;
                 text_layout.SetFontCollection(collection, text_range)?;
                 text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
+                let font_size = run.font_size.unwrap_or(font_size);
                 let font_size = if break_ligatures {
                     font_size.as_f32().next_up()
                 } else {
@@ -1388,7 +1390,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 context.width += metrics.width;
             }
             if !glyphs.is_empty() {
-                context.runs.push(ShapedRun { font_id, glyphs });
+                context.runs.push(ShapedRun { font_id, glyphs, font_size: None });
             }
         } else {
             let color_font = unsafe { font_face.IsColorFont().as_bool() };
@@ -1452,7 +1454,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 }
                 glyph_idx += cluster_glyph_count;
             }
-            context.runs.push(ShapedRun { font_id, glyphs });
+            context.runs.push(ShapedRun { font_id, glyphs, font_size: None });
         }
         Ok(())
     }

@@ -168,6 +168,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
     layout.runs.resize_with(final_run_count, || ShapedRun {
         font_id: FontId(0),
         glyphs: Vec::new(),
+        font_size: None,
     });
 
     // Every destination is at or after its source. Expanding from the right
@@ -192,6 +193,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
                 layout.runs[destination_index] = ShapedRun {
                     font_id: segment.font_id,
                     glyphs,
+                    font_size: None,
                 };
                 glyph_end = glyph_start;
             }
@@ -235,6 +237,7 @@ mod tests {
                 len: text.len(),
                 font_id: FontId(7),
                 letter_spacing: None,
+                font_size: None,
             }],
             &layout,
         );
@@ -273,11 +276,13 @@ mod tests {
                 len: 3,
                 font_id: FontId(7),
                 letter_spacing: None,
+                font_size: None,
             },
             FontRun {
                 len: 3,
                 font_id: FontId(7),
                 letter_spacing: None,
+                font_size: None,
             },
         ];
         let candidates = collect_candidates(text, &font_runs, &layout);
@@ -311,6 +316,7 @@ mod tests {
                 len: 6,
                 font_id: FontId(7),
                 letter_spacing: None,
+                font_size: None,
             }],
             &layout,
         );
@@ -340,6 +346,7 @@ mod tests {
             len: "😀".len(),
             font_id: FontId(7),
             letter_spacing: None,
+            font_size: None,
         }];
         for (id, color) in [(0, false), (1, false), (0, true), (1, true)] {
             layout.runs[0].glyphs = vec![source_glyph(0, 0.0, id, color)];
@@ -383,6 +390,7 @@ mod tests {
                 ShapedRun {
                     font_id: FontId(font),
                     glyphs,
+                    font_size: None,
                 }
             })
             .collect();
@@ -447,6 +455,7 @@ mod tests {
                 layout.runs.push(ShapedRun {
                     font_id,
                     glyphs: vec![glyph],
+                    font_size: None,
                 });
             }
         }
