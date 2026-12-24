@@ -1064,6 +1064,7 @@ impl StateInner {
             self.follow_state.start_following();
         }
         let mut provisional = false;
+        let mut only_trailing_overdraw_pending = false;
         let mut rendered_focused_item = false;
 
         let available_item_space = size(
@@ -1119,11 +1120,13 @@ impl StateInner {
 
             rendered_height += size.height;
             max_item_width = max_item_width.max(size.width);
-            provisional |= !ready;
             measured_items.push_back(item.with_measurement(size, ready));
             if !ready && visible_height >= available_height {
+                only_trailing_overdraw_pending = !provisional;
+                provisional = true;
                 break;
             }
+            provisional |= !ready;
         }
         rendered_height += padding.bottom;
 
@@ -1191,8 +1194,9 @@ impl StateInner {
             anchor.pending_end = !preserve_anchor && provisional;
         }
 
-        // Measure items in the leading overdraw
-        if !provisional {
+        // Measure items in the leading overdraw. An item pending below the viewport does not
+        // hold this up: unmeasured items above would shift the content when scrolled into.
+        if !provisional || only_trailing_overdraw_pending {
             let mut leading_overdraw = scroll_top.offset_in_item;
             while leading_overdraw < self.overdraw {
                 cursor.prev();
@@ -2682,6 +2686,44 @@ mod test {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_unready_trailing_overdraw_still_measures_leading_overdraw(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(300.))
+            .with_uniform_item_height(px(20.));
+        state.set_item_measurement_readiness(|index, _| index < 13);
+        state.scroll_to(list_offset(10, 0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                200.,
+                move |index| painted_item(index, 100., &painted),
+                cx,
+            );
+        };
+        draw(cx);
+        assert_eq!(
+            painted.borrow().as_slice(),
+            &[(10, px(0.), px(100.)), (11, px(100.), px(200.))]
+        );
+
+        // Item 13 is pending below the viewport; what is drawn still moves by exactly the scroll.
+        state.scroll_by(px(-50.));
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(9, 50.));
+        assert_eq!(
+            painted.borrow().as_slice(),
+            &[
+                (9, px(-50.), px(50.)),
+                (10, px(50.), px(150.)),
+                (11, px(150.), px(250.)),
+            ]
+        );
     }
 
     #[gpui::test]
