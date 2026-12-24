@@ -670,6 +670,9 @@ impl AppleTextSystemState {
         let mut string = CFMutableAttributedString::new();
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
+        // Where the text asked for in a faux italic ends up, in UTF16: CoreText answers with the
+        // upright face, which it shares.
+        let mut slanted = Vec::<std::ops::Range<isize>>::new();
 
         {
             let mut text = text;
@@ -690,6 +693,9 @@ impl AppleTextSystemState {
 
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
+                if length > 0 && self.slants.contains_key(&run.font_id) {
+                    slanted.push(utf16_start..utf16_end);
+                }
                 let font = &self.fonts[run.font_id.0];
                 let font_size = run.font_size.unwrap_or(font_size);
 
@@ -728,7 +734,17 @@ impl AppleTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let font_id = self.id_for_native_font(font);
+            let mut font_id = self.id_for_native_font(font);
+            // Adjacent runs differ in size, so a glyph run lies in one of them whole. A face it
+            // falls back to is slanted too, as a browser does; an emoji stands upright.
+            if !slanted.is_empty()
+                && let Some(&at) = run.string_indices().first()
+                && slanted.iter().any(|range| range.contains(&at))
+                && !self.is_emoji(font_id)
+                && !self.is_slanted(font_id)
+            {
+                font_id = self.slanted(font_id);
+            }
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -979,7 +995,8 @@ mod lenient_font_attributes {
 mod tests {
     use crate::AppleTextSystem;
     use gpui::{
-        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
+        FontFallbacks, FontFeatures, FontId, FontRun, FontStyle, GlyphId, PlatformTextSystem, font,
+        px,
     };
     use std::sync::Arc;
 
@@ -1157,6 +1174,64 @@ mod tests {
         // Runs of different fonts that both fall back to Geeza Pro for Arabic.
         assert_eq!(glyphs("لا", &[(helvetica, 4)]).len(), 1, "لا as one run");
         assert_eq!(glyphs("لا", &[(helvetica, 2), (times, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn test_a_faux_italic_is_laid_out_slanted() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
+                    .as_slice()
+                    .into(),
+            ])
+            .unwrap();
+        let upright = fonts.font_id(&font("Lilex")).unwrap();
+        let mut oblique = font("Lilex");
+        oblique.style = FontStyle::Oblique;
+        let oblique = fonts.font_id(&oblique).unwrap();
+        assert_ne!(upright, oblique);
+
+        let run = |font_id, text: &str| FontRun {
+            font_id,
+            len: text.len(),
+            letter_spacing: None,
+            font_size: None,
+        };
+        let line = |parts: &[(FontId, &str)]| {
+            let text = parts.iter().map(|(_, text)| *text).collect::<String>();
+            let runs = parts
+                .iter()
+                .map(|(font_id, text)| run(*font_id, text))
+                .collect::<Vec<_>>();
+            fonts.layout_line(&text, px(16.), &runs)
+        };
+        let ids = |parts: &[(FontId, &str)]| {
+            line(parts)
+                .runs
+                .iter()
+                .map(|run| run.font_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(ids(&[(upright, "word")]), [upright]);
+        assert_eq!(ids(&[(oblique, "word")]), [oblique]);
+        assert_eq!(
+            ids(&[(upright, "one "), (oblique, "two"), (upright, " three")]),
+            [upright, oblique, upright]
+        );
+        // Its glyphs stand where the upright face's do.
+        assert_eq!(
+            line(&[(oblique, "word")]).width,
+            line(&[(upright, "word")]).width
+        );
+
+        // A face it falls back to is slanted; an emoji is not.
+        let fallback = ids(&[(upright, "漢")]);
+        let slanted = ids(&[(oblique, "漢")]);
+        assert_ne!(fallback, slanted);
+        assert!(fonts.0.read().is_slanted(slanted[0]));
+        assert_eq!(ids(&[(oblique, "\u{1f600}")]), ids(&[(upright, "\u{1f600}")]));
     }
 
     #[test]
