@@ -419,7 +419,8 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            if width > wrap_width && boundary > last_boundary {
+            // A space past the edge hangs, as CSS's does: it never takes its word to the next line.
+            if byte != b' ' && width > wrap_width && boundary > last_boundary {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -1639,6 +1640,24 @@ mod tests {
     }
 
     #[test]
+    fn test_a_space_past_the_edge_hangs() {
+        let text = "ab cd ef";
+        let mut layout = make_layout((0..8).map(|i| glyph_at(i as f32 * 10., i)).collect());
+        layout.width = px(80.);
+        layout.len = text.len();
+        // "ab cd" is as wide as the line; the space after it is past the edge.
+        assert_eq!(
+            layout
+                .compute_wrap_boundaries(text, px(50.), None, &mut WrapScratch::default())
+                .as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 6
+            }],
+        );
+    }
+
+    #[test]
     fn test_force_width_latin_unchanged() {
         let cell_width = px(8.);
         let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(8., 1), glyph_at(16., 2)]);
@@ -2192,9 +2211,9 @@ mod tests {
         let text = "aa bb cc dd ee";
         let auto = shape(text, TextWrapStyle::Auto, None);
         let balanced = shape(text, TextWrapStyle::Balance, None);
-        // Auto fills the first line and leaves "ee" alone; balance moves "cc" down.
+        // Auto fills the first line and leaves "ee" alone; balance moves "dd" down.
         assert_eq!(wrap_indices(&auto), vec![12]);
-        assert_eq!(wrap_indices(&balanced), vec![6]);
+        assert_eq!(wrap_indices(&balanced), vec![9]);
         assert_eq!(balanced.width(), auto.width());
 
         // One line, or a clamped paragraph, wraps as auto. The clamp is not in the cache's key,
