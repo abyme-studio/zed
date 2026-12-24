@@ -11656,6 +11656,42 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn test_an_inset_shadow_falls_inside_the_border(cx: &mut TestAppContext) {
+        struct Bordered;
+        impl Render for Bordered {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(40.))
+                    .border_2()
+                    .border_color(crate::blue())
+                    .rounded(px(8.))
+                    .shadow(vec![
+                        crate::BoxShadow::new(px(0.), px(1.), crate::red()).inset(),
+                    ])
+            }
+        }
+
+        let window = cx.add_window(|_, _| Bordered);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let scale_factor = window.scale_factor();
+            let shadows = &window.rendered_frame.scene.shadows;
+            assert_eq!(shadows.len(), 1);
+            let inside = Bounds::new(point(px(2.), px(2.)), size(px(36.), px(36.)));
+            assert_eq!(shadows[0].bounds, inside.scale(scale_factor));
+            assert_eq!(
+                shadows[0].shape_bounds,
+                (inside + point(px(0.), px(1.))).scale(scale_factor)
+            );
+            assert_eq!(
+                shadows[0].corner_radii,
+                crate::Corners::all(px(6.)).scale(scale_factor)
+            );
+        })
+        .expect("draw window");
+    }
+
     struct PaintTestView(Rc<dyn Fn(&mut Window)>);
 
     impl Render for PaintTestView {
