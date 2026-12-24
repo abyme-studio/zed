@@ -1720,6 +1720,14 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+/// The scale glyphs drawn at `scale` are rasterized at: the nearest of sixteen between a scale and
+/// its double, at most 2.2% off. The atlas keeps every size it is given, so a zoom that gave each
+/// frame's own would fill it.
+fn glyph_scale(scale: f32) -> f32 {
+    const STEPS: f32 = 16.;
+    ((scale.log2() * STEPS).round() / STEPS).exp2()
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -5894,9 +5902,10 @@ impl Window {
     }
 
     /// Where a glyph at `origin` is rasterized, at what size, and the mask it is drawn under. Inside
-    /// [`Window::with_transformation`] with an even scale and no rotation, that is where and as large
-    /// as it is drawn, in the window's coordinates, so zoomed text is as sharp as text of that size.
-    /// Under any other transformation the glyph is transformed with everything else.
+    /// [`Window::with_transformation`] with an even scale and no rotation, that is where it is drawn,
+    /// in the window's coordinates, and as large to within [`glyph_scale`], so zoomed text is as
+    /// sharp as text of that size. Under any other transformation the glyph is transformed with
+    /// everything else.
     fn place_glyph(
         &self,
         origin: Point<Pixels>,
@@ -5911,7 +5920,7 @@ impl Window {
         let (_, mask, _) = mask.untransformed(mask.bounds);
         (
             drawn.map(|value| ScaledPixels(value.0)),
-            font_size * scale,
+            font_size * glyph_scale(scale),
             mask,
         )
     }
@@ -12877,6 +12886,24 @@ mod transformation_tests {
         assert_eq!(placed(moved.scale(size(2., 1.))), own);
         assert_eq!(placed(moved.rotate(radians(1.))), own);
         assert_eq!(placed(moved), own);
+    }
+
+    #[test]
+    fn a_changing_scale_rasterizes_glyphs_at_few_sizes() {
+        let mut sizes = Vec::new();
+        for step in 0..=1000 {
+            // From a half to twice, a scale of its own each frame.
+            let scale = 0.5 * 4f32.powf(step as f32 / 1000.);
+            let size = super::glyph_scale(scale);
+            assert!((size / scale - 1.).abs() < 0.023);
+            if sizes.last() != Some(&size) {
+                sizes.push(size);
+            }
+        }
+        assert_eq!(sizes.len(), 33);
+        for scale in [0.25, 0.5, 1., 2., 4.] {
+            assert_eq!(super::glyph_scale(scale), scale);
+        }
     }
 
     #[test]
