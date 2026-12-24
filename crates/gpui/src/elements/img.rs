@@ -1,9 +1,9 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
+    Interactivity, LayoutId, Length, ObjectFit, Pixels, Point, RenderImage, Resource, SharedString,
     SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, px,
+    decode_webp_image, point, px,
 };
 use anyhow::Result;
 
@@ -125,6 +125,7 @@ where
 pub struct ImageStyle {
     grayscale: bool,
     object_fit: ObjectFit,
+    object_position: Option<Point<f32>>,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
 }
@@ -134,6 +135,7 @@ impl Default for ImageStyle {
         Self {
             grayscale: false,
             object_fit: ObjectFit::Contain,
+            object_position: None,
             loading: None,
             fallback: None,
         }
@@ -154,6 +156,13 @@ pub trait StyledImage: Sized {
     /// Set the object fit for the image.
     fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.image_style().object_fit = object_fit;
+        self
+    }
+
+    /// Set where the image sits in the element once fitted, on each axis from 0 (left, top) to
+    /// 1 (right, bottom), as CSS's `object-position` in percent. By default its object fit places it.
+    fn object_position(mut self, position: Point<f32>) -> Self {
+        self.image_style().object_position = Some(position);
         self
     }
 
@@ -483,10 +492,15 @@ impl Element for Img {
                     if data.frame_count() == 0 {
                         return;
                     }
-                    let new_bounds = self
+                    let mut new_bounds = self
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
+                    if let Some(position) = self.style.object_position {
+                        let spare = bounds.size - new_bounds.size;
+                        new_bounds.origin = bounds.origin
+                            + point(spare.width * position.x, spare.height * position.y);
+                    }
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
                         .paint_image(
@@ -823,6 +837,39 @@ mod tests {
             ),
             (50, 0, 100, 100),
         );
+    }
+
+    #[gpui::test]
+    fn image_object_position_keeps_the_part_it_names(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(100, 200);
+        let mut tile_top = |fit: ObjectFit, position: Option<Point<f32>>| {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let image = img(ImageSource::Render(image.clone()))
+                    .size(px(100.))
+                    .aspect_square()
+                    .object_fit(fit);
+                match position {
+                    Some(position) => image.object_position(position),
+                    None => image,
+                }
+                .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                let sprite = sprites.last().expect("the image should paint a sprite");
+                (sprite.tile.bounds.origin.y.0, sprite.tile.bounds.size.height.0)
+            })
+        };
+        let (top, _) = tile_top(ObjectFit::Fill, None);
+        for (position, cut) in [
+            (None, 50),
+            (Some(point(0.5, 0.)), 0),
+            (Some(point(0.5, 0.5)), 50),
+            (Some(point(0.5, 1.)), 100),
+        ] {
+            assert_eq!(tile_top(ObjectFit::Cover, position), (top + cut, 100));
+        }
     }
 
     #[gpui::test]
