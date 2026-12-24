@@ -890,6 +890,52 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// The event with its positions, and a scroll's pixels, times `factor`.
+    pub(crate) fn scaled(mut self, factor: f32) -> Self {
+        match &mut self {
+            PlatformInput::MouseDown(event) => event.position *= factor,
+            PlatformInput::MouseUp(event) => event.position *= factor,
+            PlatformInput::MousePressure(event) => event.position *= factor,
+            PlatformInput::MouseMove(event) => event.position *= factor,
+            PlatformInput::MouseExited(event) => event.position *= factor,
+            PlatformInput::Scroll(event) => {
+                event.position *= factor;
+                if let ScrollDelta::Pixels(delta) = &mut event.delta {
+                    *delta *= factor;
+                }
+            }
+            PlatformInput::Pinch(event) => event.position *= factor,
+            PlatformInput::LongPress(event) => {
+                event.start_position *= factor;
+                event.position *= factor;
+            }
+            PlatformInput::TouchDrag(event) => {
+                event.start_position *= factor;
+                event.position *= factor;
+            }
+            PlatformInput::BackGesture(event) => event.start_position *= factor,
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position },
+            ) => *position *= factor,
+            PlatformInput::Touch(event) => {
+                event.position *= factor;
+                if let Some(position) = &mut event.predicted_position {
+                    *position *= factor;
+                }
+                for sample in &mut event.coalesced {
+                    sample.position *= factor;
+                }
+            }
+            PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+            | PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_) => {}
+        }
+        self
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,

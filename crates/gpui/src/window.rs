@@ -1281,6 +1281,7 @@ pub struct Window {
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
+    content_scale: f32,
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
@@ -2392,7 +2393,9 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        window.dispatch_platform_input(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2429,7 +2432,7 @@ impl Window {
                 // updated, in which case the event stays with GPUI.
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hit_test_native_view(position)
+                        window.hit_test_native_view(position / window.content_scale)
                     })
                     .ok()
                     .flatten()
@@ -2548,6 +2551,7 @@ impl Window {
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
+            content_scale: 1.,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
             element_id_stack: ElementIdStack::default(),
@@ -3402,11 +3406,14 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.scale_factor = self.platform_window.scale_factor() * self.content_scale;
+        self.viewport_size = self
+            .platform_window
+            .content_size()
+            .map(|value| value / self.content_scale);
         self.last_window_bounds = self.platform_window.window_bounds();
         cx.sync_window_update_entry(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position() / self.content_scale;
 
         self.refresh();
 
@@ -3488,7 +3495,11 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let mut insets = self.platform_window.insets();
+        insets.safe_area *= 1. / self.content_scale;
+        insets.ime *= 1. / self.content_scale;
+        insets.corner_radii *= 1. / self.content_scale;
+        insets
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -3618,7 +3629,7 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        self.platform_window.visual_viewport_bounds() / self.content_scale
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3626,7 +3637,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -3679,7 +3690,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position * self.content_scale)
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3784,6 +3796,24 @@ impl Window {
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// How much larger than the platform's logical pixels the window's content is drawn.
+    pub fn content_scale(&self) -> f32 {
+        self.content_scale
+    }
+
+    /// Draws the window's content `content_scale` times as large, as a browser zooms a page: it
+    /// is laid out in the window's size over the scale, and rasterized at the display's scale
+    /// factor times it, so text and lines stay sharp. [`Self::viewport_size`],
+    /// [`Self::scale_factor`], [`Self::mouse_position`], [`Self::insets`] and the platform's
+    /// input follow it; [`Self::bounds`] stays in the platform's logical pixels.
+    pub fn set_content_scale(&mut self, content_scale: f32, cx: &mut App) {
+        if content_scale == self.content_scale || !content_scale.is_normal() || content_scale < 0. {
+            return;
+        }
+        self.content_scale = content_scale;
+        self.bounds_changed(cx);
     }
 
     /// Overrides the display scale factor for tests.
@@ -6651,6 +6681,21 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    /// Dispatch an event as the platform reports it, its positions in the platform's logical
+    /// pixels: [`Self::dispatch_event`] takes them in the content's ([`Self::set_content_scale`]).
+    pub fn dispatch_platform_input(
+        &mut self,
+        event: PlatformInput,
+        cx: &mut App,
+    ) -> DispatchEventResult {
+        let event = if self.content_scale == 1. {
+            event
+        } else {
+            event.scaled(1. / self.content_scale)
+        };
+        self.dispatch_event(event, cx)
+    }
+
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -7806,7 +7851,9 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
-                    window.platform_window.update_ime_position(bounds);
+                    window
+                        .platform_window
+                        .update_ime_position(bounds.map(|value| value * window.content_scale));
                 }
                 window.platform_window.set_input_handler(input_handler);
             }
@@ -12864,5 +12911,72 @@ mod draw_to_image_tests {
             assert_eq!(window.rendered_frame.scene.quads.len(), quads);
         })
         .expect("draw window");
+    }
+}
+
+#[cfg(test)]
+mod content_scale_tests {
+    use crate::{
+        AppContext as _, Context, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
+        MouseDownEvent, PlatformInput, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext,
+        Window, div, point, px,
+    };
+
+    #[derive(Default)]
+    struct Root {
+        pressed: Vec<crate::Point<crate::Pixels>>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(100.)).h(px(50.)).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| this.pressed.push(event.position)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_scaled_window_lays_out_in_less_and_takes_input_where_it_is_drawn(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Root::default());
+        cx.update_window(window.into(), |_, window, cx| {
+            let (viewport, scale_factor) = (window.viewport_size(), window.scale_factor());
+            window.set_content_scale(2., cx);
+            assert_eq!(window.viewport_size(), viewport.map(|value| value / 2.));
+            assert_eq!(window.scale_factor(), scale_factor * 2.);
+            window.draw(cx).clear(cx);
+
+            // On the box as it is drawn, 200 by 100, and off it as it would be with no scale.
+            for position in [point(px(190.), px(90.)), point(px(190.), px(110.))] {
+                window.dispatch_platform_input(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            }
+            assert_eq!(window.mouse_position(), point(px(95.), px(55.)));
+        })
+        .expect("draw window");
+        window
+            .update(cx, |root, _, _| {
+                assert_eq!(root.pressed, vec![point(px(95.), px(45.))]);
+            })
+            .expect("read window");
+
+        let PlatformInput::Scroll(scroll) = PlatformInput::Scroll(ScrollEvent {
+            position: point(px(10.), px(20.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(30.))),
+            ..Default::default()
+        })
+        .scaled(0.5) else {
+            panic!("a scroll stays one")
+        };
+        assert_eq!(scroll.position, point(px(5.), px(10.)));
+        assert_eq!(scroll.delta.pixel_delta(px(20.)), point(px(0.), px(15.)));
     }
 }
