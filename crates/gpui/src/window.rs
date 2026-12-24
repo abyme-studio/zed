@@ -1326,6 +1326,7 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    frames_held: Rc<Cell<bool>>,
     failed_presents: Rc<FailedPresents>,
     present_retry_timer: Option<Task<()>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
@@ -1831,6 +1832,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let frames_held = Rc::new(Cell::new(false));
         let failed_presents = Rc::new(FailedPresents::default());
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
@@ -1998,6 +2000,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let frames_held = frames_held.clone();
             let failed_presents = failed_presents.clone();
             let scene_animation_interval = scene_animation_interval.clone();
             // An animated scene that failed waits out its pause as any other does.
@@ -2103,10 +2106,12 @@ impl Window {
                 let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
-                if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
+                if has_frame_demand
+                    && (frames_held.get() || frame_pacer.should_defer(now, min_frame_interval))
+                {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
-                    // Deferred by throttling: ask demand-driven platforms to retry.
+                    // Deferred by throttling or a hold: ask demand-driven platforms to retry.
                     handle
                         .update(&mut cx, |_, window, _| {
                             window.platform_window.schedule_frame();
@@ -2599,6 +2604,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            frames_held,
             failed_presents,
             present_retry_timer: None,
             scene_animation_interval,
@@ -3324,6 +3330,14 @@ impl Window {
     /// await points in async code.
     pub fn to_async(&self, cx: &App) -> AsyncWindowContext {
         AsyncWindowContext::new_context(cx.to_async(), self.handle)
+    }
+
+    /// While frames are held, the window keeps showing its last one: what changes, and what
+    /// [`Self::draw`] draws, is shown in the first frame after they are let go. For content that
+    /// changes in several steps and has to be laid out between them. Only a frame the platform asks
+    /// for is held, and whoever holds them lets them go.
+    pub fn hold_frames(&self, held: bool) {
+        self.frames_held.set(held);
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -9365,6 +9379,30 @@ mod tests {
         // Tick 3 without invalidation stays idle.
         request_frame(false);
         assert_eq!(platform_window.draw_count(), draw_calls + 2);
+    }
+
+    #[gpui::test]
+    fn held_frames_show_nothing_until_let_go(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        let request_frame = || platform_window.simulate_frame_request(Default::default());
+        request_frame();
+        let shown = platform_window.draw_count();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.hold_frames(true);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw the first step");
+        request_frame();
+        request_frame();
+        assert_eq!(platform_window.draw_count(), shown, "a held frame was shown");
+
+        cx.update_window(window.into(), |_, window, _| window.hold_frames(false))
+            .expect("let the frames go");
+        request_frame();
+        assert_eq!(platform_window.draw_count(), shown + 1);
     }
 
     /// A renderer whose first frames fail, and how often it was asked for one.
