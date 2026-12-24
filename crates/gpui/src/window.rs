@@ -800,7 +800,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if window.keyboard_hides_hover && window.last_input_was_keyboard() {
             return false;
         }
         self.hit_test(window)
@@ -1336,6 +1336,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    keyboard_hides_hover: bool,
     touch_gestures: TouchGestureRecognizer,
     /// The touches a listener claimed (`claim_touch`), and whether the
     /// recognizer has let go of each yet.
@@ -2593,6 +2594,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            keyboard_hides_hover: true,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4117,6 +4119,15 @@ impl Window {
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// Sets whether a key press hides hover until the mouse moves, as it does by default. An app
+    /// that wants hover to stay under a resting mouse, as a web page's does, sets it to false. Then
+    /// going between the mouse and the keyboard no longer draws every view again, so an element
+    /// styled by [`Self::last_input_was_keyboard`] (as `focus_visible` is) shows the change when its
+    /// view is next drawn.
+    pub fn set_keyboard_hides_hover(&mut self, hides: bool) {
+        self.keyboard_hides_hover = hides;
     }
 
     /// Returns whether the last input event came from a touch screen.
@@ -6656,7 +6667,8 @@ impl Window {
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
-        if self.last_input_modality != old_modality {
+        let touch = [old_modality, self.last_input_modality].contains(&InputModality::Touch);
+        if self.last_input_modality != old_modality && (self.keyboard_hides_hover || touch) {
             self.refresh();
         }
 
@@ -11654,6 +11666,43 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn test_a_window_can_keep_hover_while_the_keyboard_is_used(cx: &mut TestAppContext) {
+        struct Row;
+        struct Hovering(crate::Entity<Row>);
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("row")
+                    .size_full()
+                    .hover(|style| style.bg(crate::red()))
+            }
+        }
+        impl Render for Hovering {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        let hovered = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                quads.iter().any(|q| q.background.solid == crate::red())
+            })
+        };
+        for (hides, after_a_key) in [(true, false), (false, true)] {
+            let window = cx.add_window(|_, cx| Hovering(cx.new(|_| Row)));
+            let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+            cx.update(|window, _| window.set_keyboard_hides_hover(hides));
+            cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::none());
+            cx.run_until_parked();
+            assert!(hovered(&mut cx), "hides: {hides}");
+            cx.simulate_keystrokes("a");
+            cx.run_until_parked();
+            assert_eq!(hovered(&mut cx), after_a_key, "hides: {hides}");
+        }
     }
 
     #[gpui::test]
