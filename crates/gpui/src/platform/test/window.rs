@@ -714,6 +714,17 @@ impl PlatformWindow for TestWindow {
         self.0.lock().sprite_atlas.clone()
     }
 
+    fn draw_scene_to_image(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<RgbaImage> {
+        match &mut self.0.lock().renderer {
+            Some(renderer) => renderer.render_scene_to_image(scene, size),
+            None => anyhow::bail!("no HeadlessRenderer configured to draw a scene to an image"),
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<RgbaImage> {
         let scale_factor = self.scale_factor();

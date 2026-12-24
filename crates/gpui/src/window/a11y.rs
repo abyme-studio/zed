@@ -213,6 +213,15 @@ impl A11y {
         self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
     }
 
+    /// Reports nothing to the tree until [`Self::resume`], given what this answers.
+    pub(crate) fn pause(&mut self) -> bool {
+        std::mem::replace(&mut self.active_this_frame, false)
+    }
+
+    pub(crate) fn resume(&mut self, active: bool) {
+        self.active_this_frame = active;
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         !self.force_disabled
     }

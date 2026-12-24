@@ -51,10 +51,8 @@ use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use collections::FxHashMap;
 use futures::channel::oneshot;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
+use image::{DynamicImage, Frame, Rgba, RgbaImage};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use scheduler::Instant;
 pub use scheduler::RunnableMeta;
@@ -1553,6 +1551,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         None
+    }
+
+    /// Renders a scene of `size` to a texture of its own and returns its pixels, presenting nothing
+    /// (`Window::draw_to_image`).
+    fn draw_scene_to_image(&self, _scene: &Scene, _size: Size<DevicePixels>) -> Result<RgbaImage> {
+        anyhow::bail!("this platform cannot draw a scene to an image")
     }
 
     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.

@@ -3498,6 +3498,55 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// Draws an element to an image instead of the window: `size` at `scale_factor` device pixels
+    /// a pixel, its layout, prepaint and paint run apart from the window's frame, which stays as it
+    /// was. Nothing in it is hovered, focused or hit. The element should be built for this call: one
+    /// holding a view the window draws would take that view's state with it. An image or a font still
+    /// loading is missing from it, as it is from a frame.
+    ///
+    /// The image is as opaque as the window's renderer: give the element a background to know what is
+    /// behind it. Call it outside a draw. Errors where the platform has no offscreen rendering.
+    pub fn draw_to_image(
+        &mut self,
+        size: Size<Pixels>,
+        scale_factor: f32,
+        cx: &mut App,
+        build: impl FnOnce(&mut Window, &mut App) -> AnyElement,
+    ) -> anyhow::Result<image::RgbaImage> {
+        anyhow::ensure!(
+            self.invalidator.not_drawing(),
+            "draw_to_image was called during a draw"
+        );
+        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let viewport_size = mem::replace(&mut self.viewport_size, size);
+        let window_scale_factor = mem::replace(&mut self.scale_factor, scale_factor);
+        let a11y_active = self.a11y.pause();
+
+        self.invalidator.set_phase(DrawPhase::Prepaint);
+        let mut element = build(self, cx);
+        element.prepaint_as_root(Point::default(), size.into(), self, cx);
+        self.prepaint_deferred_draws(cx);
+        self.invalidator.set_phase(DrawPhase::Paint);
+        element.paint(self, cx);
+        self.paint_deferred_draws(cx);
+        self.invalidator.set_phase(DrawPhase::None);
+        drop(element);
+
+        self.next_frame.scene.finish();
+        let image = self.platform_window.draw_scene_to_image(
+            &self.next_frame.scene,
+            size.to_device_pixels(scale_factor),
+        );
+
+        self.next_frame.clear();
+        self.layout_engine.as_mut().unwrap().clear();
+        self.a11y.resume(a11y_active);
+        self.scale_factor = window_scale_factor;
+        self.viewport_size = viewport_size;
+        arena_scope.exit(&cx.element_arena).clear(cx);
+        image
+    }
+
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
     #[cfg(feature = "bench-support")]
@@ -12670,6 +12719,64 @@ mod transformation_tests {
                     .any(|quad| quad.background.solid == crate::red())
             );
             assert!(frame.hit_test(point(px(60.), px(60.))).ids.is_empty());
+        })
+        .expect("draw window");
+    }
+}
+
+#[cfg(test)]
+mod draw_to_image_tests {
+    use crate::{
+        App, AppContext as _, Context, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        Window, canvas, div, px, red, size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Root;
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(div().size(px(20.)).bg(red()))
+        }
+    }
+
+    #[gpui::test]
+    fn an_element_drawn_to_an_image_leaves_the_windows_frame_as_it_was(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Root);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let viewport = window.viewport_size();
+            let scale_factor = window.scale_factor();
+            let quads = window.rendered_frame.scene.quads.len();
+
+            let seen = Rc::new(Cell::new(None));
+            let image = window.draw_to_image(size(px(40.), px(30.)), 3., cx, {
+                let seen = seen.clone();
+                move |_: &mut Window, _: &mut App| {
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            seen.set(Some((
+                                bounds.size,
+                                window.viewport_size(),
+                                window.scale_factor(),
+                            )));
+                        },
+                    )
+                    .size_full()
+                    .into_any_element()
+                }
+            });
+            // The test platform has no renderer to read back from; the element was drawn all the same.
+            assert!(image.is_err());
+            let asked = size(px(40.), px(30.));
+            assert_eq!(seen.get(), Some((asked, asked, 3.)));
+
+            assert_eq!(window.viewport_size(), viewport);
+            assert_eq!(window.scale_factor(), scale_factor);
+            assert_eq!(window.rendered_frame.scene.quads.len(), quads);
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), quads);
         })
         .expect("draw window");
     }
