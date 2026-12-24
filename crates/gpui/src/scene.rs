@@ -1237,6 +1237,13 @@ impl TransformationMatrix {
         (a * d - b * c).abs().sqrt()
     }
 
+    /// How much larger it draws everything, when it scales both axes alike and turns nothing. `None`
+    /// for any other transformation, and for one that does not scale.
+    pub(crate) fn even_scale(&self) -> Option<f32> {
+        let [[x, a], [b, y]] = self.rotation_scale;
+        (a == 0.0 && b == 0.0 && x == y && x > 0.0 && x != 1.0).then_some(x)
+    }
+
     /// Apply transformation to a point, mainly useful for debugging
     pub fn apply(&self, point: Point<Pixels>) -> Point<Pixels> {
         let input = [point.x.0, point.y.0];

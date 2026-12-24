@@ -5828,7 +5828,7 @@ impl Window {
 
         let element_opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
+        let (glyph_origin, font_size, content_mask) = self.place_glyph(origin, font_size);
 
         let quantized_origin = Point::new(
             round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
@@ -5867,7 +5867,6 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
@@ -5892,6 +5891,29 @@ impl Window {
             }
         }
         Ok(())
+    }
+
+    /// Where a glyph at `origin` is rasterized, at what size, and the mask it is drawn under. Inside
+    /// [`Window::with_transformation`] with an even scale and no rotation, that is where and as large
+    /// as it is drawn, in the window's coordinates, so zoomed text is as sharp as text of that size.
+    /// Under any other transformation the glyph is transformed with everything else.
+    fn place_glyph(
+        &self,
+        origin: Point<Pixels>,
+        font_size: Pixels,
+    ) -> (Point<ScaledPixels>, Pixels, ContentMask<ScaledPixels>) {
+        let mask = self.snapped_content_mask();
+        let origin = origin.scale(self.scale_factor());
+        let Some(scale) = mask.transform.even_scale() else {
+            return (origin, font_size, mask);
+        };
+        let drawn = mask.transform.apply(origin.map(|value| px(value.0)));
+        let (_, mask, _) = mask.untransformed(mask.bounds);
+        (
+            drawn.map(|value| ScaledPixels(value.0)),
+            font_size * scale,
+            mask,
+        )
     }
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
@@ -5933,7 +5955,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
+        let (glyph_origin, font_size, content_mask) = self.place_glyph(origin, font_size);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
             font_id,
@@ -5960,7 +5982,6 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
@@ -12812,6 +12833,50 @@ mod transformation_tests {
             );
         })
         .expect("draw window");
+    }
+
+    #[gpui::test]
+    fn a_zoomed_glyph_is_rasterized_where_and_as_large_as_it_is_drawn(cx: &mut TestAppContext) {
+        struct Glyph(TransformationMatrix);
+        impl Render for Glyph {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let transformation = self.0;
+                crate::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let device = window.scale_factor();
+                        window.with_transformation(transformation, |window| {
+                            let (origin, size, mask) =
+                                window.place_glyph(point(px(10.), px(20.)), px(16.));
+                            let origin = origin.map(|value| px(value.0 / device));
+                            let unit = mask.transform == TransformationMatrix::unit();
+                            GLYPH.with(|glyph| glyph.set(Some((origin, size, unit))));
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+        thread_local! {
+            static GLYPH: Cell<Option<(Point<Pixels>, Pixels, bool)>> = const { Cell::new(None) };
+        }
+        let mut placed = |transformation: TransformationMatrix| {
+            let window = cx.add_window(|_, _| Glyph(transformation));
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("draw window");
+            GLYPH.with(|glyph| glyph.take()).expect("the glyph's place")
+        };
+        let moved = TransformationMatrix::unit().translate(point(ScaledPixels(5.), ScaledPixels(6.)));
+        // Moved and doubled: drawn at (25, 46), at 32.
+        assert_eq!(
+            placed(moved.scale(size(2., 2.))),
+            (point(px(25.), px(46.)), px(32.), true)
+        );
+        // Stretched, turned or only moved: transformed with all else.
+        let own = (point(px(10.), px(20.)), px(16.), false);
+        assert_eq!(placed(moved.scale(size(2., 1.))), own);
+        assert_eq!(placed(moved.rotate(radians(1.))), own);
+        assert_eq!(placed(moved), own);
     }
 
     #[test]
