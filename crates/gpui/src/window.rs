@@ -1306,6 +1306,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    with_frame_callbacks: RefCell<Vec<Box<dyn FnOnce()>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -2580,6 +2581,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            with_frame_callbacks: Default::default(),
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
             next_native_view_id: 0,
@@ -3340,6 +3342,23 @@ impl Window {
         self.frames_held.set(held);
     }
 
+    /// Runs the given closure when the frame being painted is shown, just before it is handed to the
+    /// platform, for what the app draws outside the scene and has to change with it. A paint is not
+    /// always shown at once: a key's dispatch paints a dirty window for the next frame to show, and
+    /// a frame with no drawable ready is deferred. Closures run in the order they were given, those
+    /// of a paint that was never shown with the next one that is. It asks for no frame.
+    pub fn with_frame(&self, callback: impl FnOnce() + 'static) {
+        self.with_frame_callbacks
+            .borrow_mut()
+            .push(Box::new(callback));
+    }
+
+    fn run_with_frame_callbacks(&self) {
+        for callback in self.with_frame_callbacks.take() {
+            callback();
+        }
+    }
+
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
@@ -3529,6 +3548,7 @@ impl Window {
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
     #[cfg(any(test, feature = "test-support"))]
     pub fn render_to_image(&self) -> anyhow::Result<image::RgbaImage> {
+        self.run_with_frame_callbacks();
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
     }
@@ -4384,7 +4404,11 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        let outcome = self
+            .platform_window
+            .draw_with(&self.rendered_frame.scene, &mut || {
+                self.run_with_frame_callbacks()
+            });
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]
@@ -9403,6 +9427,44 @@ mod tests {
             .expect("let the frames go");
         request_frame();
         assert_eq!(platform_window.draw_count(), shown + 1);
+    }
+
+    #[gpui::test]
+    fn what_goes_with_a_frame_waits_until_it_is_shown(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        let request_frame = || platform_window.simulate_frame_request(Default::default());
+        request_frame();
+
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        for paint in [1, 2] {
+            let ran = ran.clone();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.with_frame(move || ran.borrow_mut().push(paint));
+            })
+            .expect("paint without showing it");
+        }
+        assert!(ran.borrow().is_empty(), "ran with a paint not shown");
+
+        let hold = |cx: &mut TestAppContext, held| {
+            cx.update_window(window.into(), |_, window, _| window.hold_frames(held))
+                .expect("hold the frames")
+        };
+        hold(cx, true);
+        request_frame();
+        assert!(ran.borrow().is_empty(), "ran with a frame held");
+        hold(cx, false);
+
+        platform_window.set_next_draw_outcome(crate::DrawOutcome::Deferred);
+        request_frame();
+        assert!(ran.borrow().is_empty(), "ran with a frame put off");
+
+        request_frame();
+        assert_eq!(*ran.borrow(), [1, 2]);
+        request_frame();
+        assert_eq!(*ran.borrow(), [1, 2], "ran twice");
     }
 
     /// A renderer whose first frames fail, and how often it was asked for one.

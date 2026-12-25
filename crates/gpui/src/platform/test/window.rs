@@ -687,6 +687,10 @@ impl PlatformWindow for TestWindow {
     }
 
     fn draw(&self, scene: &Scene) -> DrawOutcome {
+        self.draw_with(scene, &mut || {})
+    }
+
+    fn draw_with(&self, scene: &Scene, with_frame: &mut dyn FnMut()) -> DrawOutcome {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         state.draw_count += 1;
@@ -695,6 +699,9 @@ impl PlatformWindow for TestWindow {
         {
             return outcome;
         }
+        drop(state);
+        with_frame();
+        let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);

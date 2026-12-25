@@ -2205,7 +2205,15 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
-        let mut this = self.0.lock();
+        self.draw_with(scene, &mut || {})
+    }
+
+    fn draw_with(
+        &self,
+        scene: &gpui::Scene,
+        with_frame: &mut dyn FnMut(),
+    ) -> gpui::DrawOutcome {
+        let this = self.0.lock();
         let acquired = if self.2.is_some() {
             let MacWindowState {
                 drawable,
@@ -2229,6 +2237,10 @@ impl PlatformWindow for MacWindow {
                 return gpui::DrawOutcome::Failed;
             }
         };
+        // Not under the lock: it is the app's code.
+        drop(this);
+        with_frame();
+        let mut this = self.0.lock();
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
