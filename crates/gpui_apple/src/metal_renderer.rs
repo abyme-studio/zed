@@ -458,8 +458,15 @@ impl MetalRenderer {
         &self.sprite_atlas
     }
 
+    /// Whether the next frame is shown with Core Animation's current transaction. An app that
+    /// changes layers of its own beside this one can ask for that while it paints, by setting
+    /// `presentsWithTransaction` on the layer: that frame alone and those changes show together.
     pub fn presents_with_transaction(&self) -> bool {
         self.presents_with_transaction
+            || self
+                .layer
+                .as_ref()
+                .is_some_and(|layer| layer.presentsWithTransaction())
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -546,10 +553,12 @@ impl MetalRenderer {
             }
         };
 
-        if self.presents_with_transaction {
+        if self.presents_with_transaction() {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
             drawable.present();
+            // Asked for by the app, it was for this frame alone.
+            layer.setPresentsWithTransaction(self.presents_with_transaction);
         } else {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
