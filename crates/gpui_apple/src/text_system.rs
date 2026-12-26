@@ -75,9 +75,24 @@ unsafe extern "C" {
     fn CTTypesetterCreateLine(typesetter: CFTypeRef, range: CFRange) -> CTLineRef;
 }
 
-/// `string` as one line. `CTLineCreateWithAttributedString` leaves out kerning once a line is some
-/// ten thousand characters long, so a paragraph would grow wider as it passes that.
-fn shape_line(string: &CFMutableAttributedString) -> CTLine {
+/// The most letters past Cyrillic in a line that is laid out unbounded.
+const UNBOUNDED_LETTERS: usize = 5_000;
+
+/// `string`, which holds `text`, as one line. `CTLineCreateWithAttributedString` leaves out kerning
+/// once a line is some ten thousand characters long, so a paragraph would grow wider as it passes
+/// that. Unbounded, a right-to-left line takes the square of its length, 26 s for 100,000 letters
+/// of Arabic, and Hindi, Thai and emoji several times as long as bounded: a line with many such
+/// letters is left as Core Text bounds it.
+fn shape_line(string: &CFMutableAttributedString, text: &str) -> CTLine {
+    if text.len() > UNBOUNDED_LETTERS
+        && text
+            .chars()
+            .filter(|c| *c >= '\u{590}')
+            .nth(UNBOUNDED_LETTERS)
+            .is_some()
+    {
+        return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+    }
     unsafe {
         let options = CFDictionary::from_CFType_pairs(&[(
             CFString::wrap_under_get_rule(kCTTypesetterOptionAllowUnboundedLayout),
@@ -751,7 +766,7 @@ impl AppleTextSystemState {
             }
         }
         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
-        let line = shape_line(&string);
+        let line = shape_line(&string, text);
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
@@ -1213,6 +1228,33 @@ mod tests {
         let short = "AVAVAVAVAVAVAVAVAVAV Today";
         let long = format!("{short}{}", " and on it goes".repeat(2000));
         assert_eq!(end_of_pairs(&long), end_of_pairs(short));
+    }
+
+    #[test]
+    fn test_a_very_long_line_is_laid_out_at_once() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for (script, words) in [
+            ("Latin", "AVAVA Today and on it goes "),
+            ("Arabic", "هذا نص عربي طويل يكفي "),
+            ("Hebrew", "זה משפט ארוך בעברית "),
+            ("Hindi", "यह एक लंबा वाक्य है "),
+        ] {
+            let text: String = words.chars().cycle().take(100_000).collect();
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+                letter_spacing: None,
+                font_size: None,
+            };
+            let start = std::time::Instant::now();
+            let layout = fonts.layout_line(&text, px(14.), &[run]);
+            let took = start.elapsed();
+            println!("{script}: {took:?}");
+            assert_eq!(layout.len, text.len());
+            // Unbounded, Arabic and Hebrew take over ten seconds.
+            assert!(took.as_secs() < 5, "{script} took {took:?}");
+        }
     }
 
     #[test]
