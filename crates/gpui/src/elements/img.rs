@@ -841,7 +841,8 @@ mod tests {
         );
     }
 
-    /// A picture as wide as a share of its box is as high as its own shape makes it there.
+    /// A picture as wide as a share of its box is as high as its own shape makes it there: at the
+    /// top of its box, where one in a box too high would be drawn in the middle.
     #[gpui::test]
     fn image_width_as_a_share_keeps_its_shape(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
@@ -856,11 +857,14 @@ mod tests {
             let (drawn, scale_factor) = window.update(|window, _| {
                 let sprites = &window.rendered_frame.scene.polychrome_sprites;
                 let sprite = sprites.last().expect("the image should paint a sprite");
-                (sprite.bounds.size, window.scale_factor())
+                (sprite.bounds, window.scale_factor())
             });
             assert_eq!(
                 drawn,
-                size(px(80.).scale(scale_factor), px(40.).scale(scale_factor)),
+                Bounds {
+                    origin: point(px(0.).scale(scale_factor), px(0.).scale(scale_factor)),
+                    size: size(px(80.).scale(scale_factor), px(40.).scale(scale_factor)),
+                },
                 "in a column: {column}"
             );
         }
