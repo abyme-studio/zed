@@ -2,9 +2,11 @@ use anyhow::anyhow;
 use collections::{HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
-    attributed_string::CFMutableAttributedString,
-    base::{CFRange, TCFType},
-    string::CFString,
+    attributed_string::{CFAttributedStringRef, CFMutableAttributedString},
+    base::{CFRange, CFType, CFTypeRef, TCFType},
+    boolean::CFBoolean,
+    dictionary::{CFDictionary, CFDictionaryRef},
+    string::{CFString, CFStringRef},
 };
 use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
@@ -16,7 +18,7 @@ use core_text::{
     font::CTFont,
     font_collection::CTFontCollectionRef,
     font_descriptor::CTFontDescriptor,
-    line::CTLine,
+    line::{CTLine, CTLineRef},
     string_attributes::kCTFontAttributeName,
 };
 use font_kit::{
@@ -45,7 +47,6 @@ use std::{borrow::Cow, char, convert::TryFrom, sync::Arc};
 
 #[cfg(target_os = "macos")]
 use {
-    core_foundation::base::CFType,
     gpui::{Hsla, Rgba},
     std::sync::OnceLock,
 };
@@ -66,11 +67,39 @@ unsafe extern "C" {
         matrix: *const core_graphics::geometry::CGAffineTransform,
         attributes: core_text::font_descriptor::CTFontDescriptorRef,
     ) -> core_text::font::CTFontRef;
+    static kCTTypesetterOptionAllowUnboundedLayout: CFStringRef;
+    fn CTTypesetterCreateWithAttributedStringAndOptions(
+        string: CFAttributedStringRef,
+        options: CFDictionaryRef,
+    ) -> CFTypeRef;
+    fn CTTypesetterCreateLine(typesetter: CFTypeRef, range: CFRange) -> CTLineRef;
+}
+
+/// `string` as one line. `CTLineCreateWithAttributedString` leaves out kerning once a line is some
+/// ten thousand characters long, so a paragraph would grow wider as it passes that.
+fn shape_line(string: &CFMutableAttributedString) -> CTLine {
+    unsafe {
+        let options = CFDictionary::from_CFType_pairs(&[(
+            CFString::wrap_under_get_rule(kCTTypesetterOptionAllowUnboundedLayout),
+            CFBoolean::true_value(),
+        )]);
+        let typesetter = CTTypesetterCreateWithAttributedStringAndOptions(
+            string.as_concrete_TypeRef() as CFAttributedStringRef,
+            options.as_concrete_TypeRef(),
+        );
+        if typesetter.is_null() {
+            return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        }
+        let typesetter = CFType::wrap_under_create_rule(typesetter);
+        // An empty range is the whole string.
+        let line = CTTypesetterCreateLine(typesetter.as_CFTypeRef(), CFRange::init(0, 0));
+        CTLine::wrap_under_create_rule(line)
+    }
 }
 
 /// A face's `wght` axis, its least and greatest weight; `None` for a face that has none.
 fn wght_axis(font: &CTFont) -> Option<(f32, f32)> {
-    use core_foundation::{base::CFType, dictionary::CFDictionary, number::CFNumber};
+    use core_foundation::number::CFNumber;
     let axes = font.get_variation_axes()?;
     let key = |k: &str| CFString::new(k);
     let num = |d: &CFDictionary<CFString, CFType>, k: &str| {
@@ -722,7 +751,7 @@ impl AppleTextSystemState {
             }
         }
         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
-        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        let line = shape_line(&string);
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
@@ -1160,6 +1189,25 @@ mod tests {
         );
         assert_eq!(layout.len, 6);
         assert!(!layout.runs.is_empty());
+    }
+
+    #[test]
+    fn test_a_very_long_line_is_kerned() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let end_of_pairs = |text: &str| {
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+                letter_spacing: None,
+                font_size: None,
+            };
+            let layout = fonts.layout_line(text, px(14.), &[run]);
+            f32::from(layout.x_for_index(20))
+        };
+        let short = "AVAVAVAVAVAVAVAVAVAV Today";
+        let long = format!("{short}{}", " and on it goes".repeat(2000));
+        assert_eq!(end_of_pairs(&long), end_of_pairs(short));
     }
 
     #[test]
