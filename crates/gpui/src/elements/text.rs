@@ -870,14 +870,39 @@ impl TextLayout {
                             text_style.line_clamp
                             && let Some(wrap_width) = wrap_width
                         {
-                            line_wrapper.truncate_wrapped_line(
-                                text.clone(),
-                                wrap_width,
-                                max_lines,
-                                &truncation_affix,
-                                &runs,
-                                truncate_from,
-                            )
+                            // As below: wrapped as it is drawn, it may fit in its lines though its
+                            // characters' advances added up say it does not.
+                            let fits = window
+                                .text_system()
+                                .shape_text_with_options(
+                                    text.clone(),
+                                    font_size,
+                                    &runs,
+                                    Some(wrap_width),
+                                    None,
+                                    &inline_objects,
+                                    text_style.wrap_options(),
+                                )
+                                .log_err()
+                                .is_some_and(|lines| {
+                                    lines
+                                        .iter()
+                                        .map(|line| line.wrap_boundaries.len() + 1)
+                                        .sum::<usize>()
+                                        <= max_lines
+                                });
+                            if fits {
+                                (text.clone(), Cow::Borrowed(&*runs))
+                            } else {
+                                line_wrapper.truncate_wrapped_line(
+                                    text.clone(),
+                                    wrap_width,
+                                    max_lines,
+                                    &truncation_affix,
+                                    &runs,
+                                    truncate_from,
+                                )
+                            }
                         } else if let Some(unclipped) = window
                             .text_system()
                             .shape_text_with_options(
