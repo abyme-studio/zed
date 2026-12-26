@@ -978,8 +978,12 @@ impl CosmicTextSystemState {
             }
             let is_emoji = loaded_font.is_known_emoji_font;
 
-            // HACK: Prevent crash caused by variation selectors.
-            if glyph.glyph_id == 3 && is_emoji {
+            // HACK: Prevent crash caused by variation selectors. In Android 16's font of flags
+            // glyph 3 is the letter C of a flag, drawn when it stands alone.
+            if glyph.glyph_id == 3
+                && is_emoji
+                && loaded_font.font.as_swash().charmap().map('\u{1F1E8}') != 3
+            {
                 continue;
             }
 
