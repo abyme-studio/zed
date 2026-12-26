@@ -1,9 +1,9 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, Point, RenderImage, Resource, SharedString,
-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, point, px,
+    AnyElement, AnyImageCache, App, Asset, AssetLogger, AvailableSpace, Bounds, DefiniteLength,
+    Element, ElementId, Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Point, RenderImage,
+    Resource, SharedString, SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image,
+    decode_static_image, decode_webp_image, point, px,
 };
 use anyhow::Result;
 
@@ -309,6 +309,7 @@ impl Element for Img {
                 cx,
                 |mut style, window, cx| {
                     let mut replacement_id = None;
+                    let mut natural: Option<crate::Size<Pixels>> = None;
 
                     match self.source.use_data(
                         self.image_cache
@@ -381,8 +382,12 @@ impl Element for Img {
                                         )
                                     }
                                     // A share of what it is in: its aspect ratio gives the height,
-                                    // once that share is known.
-                                    _ => Length::Auto,
+                                    // once that share is known. Until then, as what it is in shrinks
+                                    // to fit it, it is of its natural size.
+                                    _ => {
+                                        natural = Some(image_size);
+                                        Length::Auto
+                                    }
                                 };
                             }
 
@@ -429,7 +434,27 @@ impl Element for Img {
                         }
                     }
 
-                    window.request_layout(style, replacement_id, cx)
+                    let Some(natural) = natural else {
+                        return window.request_layout(style, replacement_id, cx);
+                    };
+                    let ratio = natural.width / natural.height;
+                    window.request_measured_layout(style, move |known, available, _, _| {
+                        match (known.width, known.height) {
+                            (Some(width), Some(height)) => crate::size(width, height),
+                            (Some(width), None) => crate::size(width, width / ratio),
+                            (None, Some(height)) => crate::size(height * ratio, height),
+                            // It holds no box open: one with less room than it is wide is as wide
+                            // as its room (CSS Sizing 3, 5.2.2: compressible replaced elements).
+                            (None, None) => {
+                                let width = match available.width {
+                                    AvailableSpace::Definite(room) => natural.width.min(room),
+                                    AvailableSpace::MinContent => px(0.),
+                                    AvailableSpace::MaxContent => natural.width,
+                                };
+                                crate::size(width, width / ratio)
+                            }
+                        }
+                    })
                 },
             );
 
@@ -870,6 +895,43 @@ mod tests {
         }
     }
 
+    /// In a box that shrinks to fit it, one as wide as a share of that box is of its natural size, and
+    /// no wider than the box may be.
+    #[gpui::test]
+    fn image_width_as_a_share_fills_a_box_that_fits_it(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        for (column, room, wide) in [
+            (false, 300., 200.),
+            (true, 300., 200.),
+            (false, 80., 80.),
+            (true, 80., 80.),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(300.), px(300.)), |_, _| {
+                let fits = div().child(img(ImageSource::Render(image.clone())).w_full());
+                let row = div().w(px(room)).flex().items_start();
+                let row = if column { row.flex_col() } else { row };
+                row.child(fits).into_any_element()
+            });
+            let (drawn, scale_factor) = window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                let sprite = sprites.last().expect("the image should paint a sprite");
+                (sprite.bounds, window.scale_factor())
+            });
+            assert_eq!(
+                drawn,
+                Bounds {
+                    origin: point(px(0.).scale(scale_factor), px(0.).scale(scale_factor)),
+                    size: size(
+                        px(wide).scale(scale_factor),
+                        px(wide / 2.).scale(scale_factor)
+                    ),
+                },
+                "in a column: {column}, with room for {room}"
+            );
+        }
+    }
+
     #[gpui::test]
     fn image_object_position_keeps_the_part_it_names(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
@@ -889,7 +951,10 @@ mod tests {
             window.update(|window, _| {
                 let sprites = &window.rendered_frame.scene.polychrome_sprites;
                 let sprite = sprites.last().expect("the image should paint a sprite");
-                (sprite.tile.bounds.origin.y.0, sprite.tile.bounds.size.height.0)
+                (
+                    sprite.tile.bounds.origin.y.0,
+                    sprite.tile.bounds.size.height.0,
+                )
             })
         };
         let (top, _) = tile_top(ObjectFit::Fill, None);
