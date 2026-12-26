@@ -419,13 +419,13 @@ impl Platform for AndroidPlatform {
         if self.0.window().is_some() {
             let id = self.0.next_other.get();
             self.0.next_other.set(id + 1);
-            let window = AndroidWindow::new(handle, options, self.0.gpu_context.clone(), Some(id), None)?;
+            let window = AndroidWindow::new(handle, options, self.0.gpu_context.clone(), Some(id), None, self.0.foreground_executor.clone())?;
             self.0.others.borrow_mut().push((id, Rc::downgrade(&window.0)));
             others::opened(id);
             return Ok(Box::new(window));
         }
         let surface = self.0.main_surface.borrow_mut().take();
-        let window = AndroidWindow::new(handle, options, self.0.gpu_context.clone(), None, surface)?;
+        let window = AndroidWindow::new(handle, options, self.0.gpu_context.clone(), None, surface, self.0.foreground_executor.clone())?;
         window.0.set_origin(self.0.main_origin.get());
         if let Some(insets) = self.0.main_insets.borrow().clone() {
             window.0.set_insets(insets);

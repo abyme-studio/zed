@@ -15,8 +15,9 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use crate::android::CallbackSlot;
+use crate::typed_text::{Held, TypedText, carry};
 use gpui::{
-    Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration, TextInputMode,
+    Autocapitalize, FocusId, PlatformInputHandler, TextInputAction, TextInputConfiguration, TextInputMode,
     TextInputStateChange,
 };
 
@@ -94,22 +95,14 @@ mod ime {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     pub seq: u32,
+    /// The number of the text it was made on (`Keyboard::State`).
+    pub on: u32,
     /// The run of the text before the edit that `text` replaced; none when only the selection or
     /// the composing region moved.
     pub replaced: Option<TextSpan>,
     pub text: String,
     pub selection: TextSpan,
     pub compose_region: Option<TextSpan>,
-}
-
-/// What the view holds, as we last set or read it.
-#[derive(Clone, PartialEq, Eq)]
-struct Mirror {
-    /// Where `text` starts in the document.
-    base: usize,
-    text: Vec<u16>,
-    selection: Range<usize>,
-    compose: Option<Range<usize>>,
 }
 
 /// Window `id`'s view, which holds the keyboard's text for it (others.rs).
@@ -134,8 +127,8 @@ impl Keyboard {
         super::others::keyboard(self.id, super::others::Keyboard::Editor { input_type: input_type.bits(), action, autocomplete });
     }
 
-    fn state(self, seq: u32, state: TextInputState) {
-        super::others::keyboard(self.id, super::others::Keyboard::State { seq, state });
+    fn state(self, seq: u32, number: u32, state: TextInputState) {
+        super::others::keyboard(self.id, super::others::Keyboard::State { seq, number, state });
     }
 
     fn anchor(self, rects: Vec<f32>) {
@@ -145,7 +138,7 @@ impl Keyboard {
 
 #[derive(Default)]
 pub(crate) struct TextInput {
-    mirror: RefCell<Option<Mirror>>,
+    typed: RefCell<TypedText>,
     configuration: RefCell<TextInputConfiguration>,
     /// True while we apply the IME's edit, so GPUI's echo of it is not sent back mid-way.
     native_edit: Cell<bool>,
@@ -153,31 +146,58 @@ pub(crate) struct TextInput {
     seq: Cell<u32>,
     /// The caret and composing characters we last said (`Keyboard::Anchor`).
     anchor: RefCell<Vec<f32>>,
+    /// The input the view's text is of.
+    field: Cell<Option<FocusId>>,
+    /// The keyboard is to come up with the text we send next.
+    showing: Cell<bool>,
+    /// A `settle` is on its way.
+    settling: Cell<bool>,
 }
 
 impl TextInput {
-    pub(crate) fn state_changed(
-        &self,
-        keyboard: Keyboard,
-        handlers: &CallbackSlot<PlatformInputHandler>,
-        change: TextInputStateChange,
-    ) {
+    /// GPUI says so inside an update, where its input handler cannot be read. True when the caller is
+    /// to call `settle` once that update is over.
+    pub(crate) fn state_changed(&self, keyboard: Keyboard, change: TextInputStateChange) -> bool {
         match change {
             TextInputStateChange::FocusGained => {
-                self.mirror.replace(None);
-                self.push(keyboard, handlers);
-                keyboard.show();
+                self.typed.borrow_mut().forget();
+                self.showing.set(true);
             }
             TextInputStateChange::FocusLost => {
-                self.mirror.replace(None);
+                self.typed.borrow_mut().forget();
                 self.anchor.replace(Vec::new());
+                self.field.set(None);
+                self.showing.set(false);
                 keyboard.hide();
+                return false;
             }
             TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
-                if !self.native_edit.get() {
-                    self.push(keyboard, handlers);
+                if self.native_edit.get() {
+                    return false;
                 }
             }
+        }
+        !self.settling.replace(true)
+    }
+
+    /// The input GPUI's handler is of, as each draw sets it: GPUI says no focus was gained when it goes
+    /// from one input to another. True as in `state_changed`.
+    pub(crate) fn set_field(&self, field: Option<FocusId>) -> bool {
+        let previous = self.field.replace(field);
+        if previous == field || previous.is_none() || field.is_none() {
+            return false;
+        }
+        self.typed.borrow_mut().forget();
+        self.showing.set(true);
+        !self.settling.replace(true)
+    }
+
+    /// Sends the view what the focused input holds, then the keyboard when it is to come up.
+    pub(crate) fn settle(&self, keyboard: Keyboard, handlers: &CallbackSlot<PlatformInputHandler>) {
+        self.settling.set(false);
+        self.push(keyboard, handlers);
+        if self.showing.replace(false) {
+            keyboard.show();
         }
     }
 
@@ -230,18 +250,18 @@ impl TextInput {
     /// Sets the view's text from the focused input, unless it already holds the same, and says
     /// where its caret is.
     fn push(&self, keyboard: Keyboard, handlers: &CallbackSlot<PlatformInputHandler>) {
-        let read = handlers.with(read_mirror).flatten();
-        let Some(mirror) = read else { return };
-        if self.mirror.borrow().as_ref() != Some(&mirror) {
+        let Some(now) = handlers.with(read).flatten() else { return };
+        let sent = self.typed.borrow_mut().send(now.clone());
+        if let Some(number) = sent {
             keyboard.state(
                 self.seq.get(),
+                number,
                 TextInputState {
-                    text: String::from_utf16_lossy(&mirror.text),
-                    selection: TextSpan { start: mirror.selection.start, end: mirror.selection.end },
-                    compose_region: mirror.compose.clone().map(|c| TextSpan { start: c.start, end: c.end }),
+                    text: String::from_utf16_lossy(&now.text),
+                    selection: TextSpan { start: now.selection.start, end: now.selection.end },
+                    compose_region: now.compose.map(|c| TextSpan { start: c.start, end: c.end }),
                 },
             );
-            self.mirror.replace(Some(mirror));
         }
         self.anchor(keyboard, handlers);
     }
@@ -250,8 +270,9 @@ impl TextInput {
     /// otherwise than the view holds (a field that refuses a character, say).
     pub(crate) fn apply(&self, keyboard: Keyboard, edit: &Edit, handlers: &CallbackSlot<PlatformInputHandler>) {
         self.seq.set(edit.seq);
-        // An edit to a text we never sent: the view's copy is stale, so send it ours.
-        let Some(previous) = self.mirror.borrow().clone() else {
+        // An edit to another input's text: the view's copy is stale, so send it ours.
+        let previous = self.typed.borrow_mut().edited(edit.on);
+        let Some(previous) = previous else {
             self.push(keyboard, handlers);
             return;
         };
@@ -271,6 +292,16 @@ impl TextInput {
         self.native_edit.set(true);
         handlers.with(|handler| {
             if !handler.query_accepts_focused_text_input() {
+                return;
+            }
+            // The app changed the text since: the edit gives only its own change, and the view gets the
+            // text as it is after.
+            let Some(now) = read_between(handler, base, previous.tail) else { return };
+            if now != previous.text {
+                let caret = handler.selected_text_range(false).map_or(now.len(), |s| s.range.end.saturating_sub(base));
+                if let Some((run, new)) = carry(&previous.text, (&text, selection.end), (&now, caret)) {
+                    handler.replace_text_in_range(Some(in_document(&run)), &String::from_utf16_lossy(&new));
+                }
                 return;
             }
             // A run that is not the composing region is replaced first; the composing region is
@@ -306,13 +337,13 @@ impl TextInput {
             }
         });
         self.native_edit.set(false);
-        self.mirror.replace(Some(Mirror { base, text, selection, compose }));
+        self.typed.borrow_mut().holds(Held { base, text, tail: previous.tail, selection, compose });
         self.push(keyboard, handlers);
     }
 
     /// Says where the caret and the composing characters are, when they moved.
     fn anchor(&self, keyboard: Keyboard, handlers: &CallbackSlot<PlatformInputHandler>) {
-        let Some(mirror) = self.mirror.borrow().clone() else { return };
+        let Some(mirror) = self.typed.borrow().shown().cloned() else { return };
         let scale = keyboard.scale;
         let rects = handlers.with(|handler| {
             let caret = mirror.base + mirror.selection.end;
@@ -334,14 +365,11 @@ impl TextInput {
 }
 
 /// The focused input's text around its caret, as the view should hold it.
-fn read_mirror(handler: &mut PlatformInputHandler) -> Option<Mirror> {
+fn read(handler: &mut PlatformInputHandler) -> Option<Held> {
     if !handler.query_accepts_focused_text_input() {
         return None;
     }
-    let document = handler
-        .text_input_editable_range()
-        .or_else(|| handler.text_length_utf16().map(|length| 0..length))
-        .filter(|range| range.start <= range.end)?;
+    let document = document(handler)?;
     let selection = handler.selected_text_range(false)?.range;
     let start = selection.start.saturating_sub(WINDOW / 2).max(document.start);
     let end = (start + WINDOW).min(document.end);
@@ -353,5 +381,21 @@ fn read_mirror(handler: &mut PlatformInputHandler) -> Option<Mirror> {
         range.start.saturating_sub(base).min(text.len())..range.end.saturating_sub(base).min(text.len())
     };
     let compose = handler.marked_text_range().map(local).filter(|c| !c.is_empty());
-    Some(Mirror { base, selection: local(selection), compose, text })
+    let tail = document.end.saturating_sub(base + text.len());
+    Some(Held { base, tail, selection: local(selection), compose, text })
+}
+
+/// The input's text from `base` to `tail` units before its end.
+fn read_between(handler: &mut PlatformInputHandler, base: usize, tail: usize) -> Option<Vec<u16>> {
+    let end = document(handler)?.end.saturating_sub(tail).max(base);
+    let mut adjusted = None;
+    let text = handler.text_for_range(base..end, &mut adjusted)?;
+    Some(text.encode_utf16().collect())
+}
+
+fn document(handler: &mut PlatformInputHandler) -> Option<Range<usize>> {
+    handler
+        .text_input_editable_range()
+        .or_else(|| handler.text_length_utf16().map(|length| 0..length))
+        .filter(|range| range.start <= range.end)
 }

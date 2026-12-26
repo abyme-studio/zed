@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, HeadlessAtlas,
+    AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, ForegroundExecutor,
+    GpuSpecs, HeadlessAtlas,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
@@ -77,6 +78,7 @@ pub(crate) struct AndroidWindowState {
     back_enabled: Cell<bool>,
     pub(crate) input_handler: CallbackSlot<PlatformInputHandler>,
     pub(crate) text_input: super::text_input::TextInput,
+    executor: ForegroundExecutor,
     request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_callback: CallbackSlot<Box<dyn FnMut(bool)>>,
@@ -99,6 +101,18 @@ pub(crate) fn scale_of() -> f32 {
 }
 
 impl AndroidWindowState {
+    /// `TextInput::settle`, once GPUI is out of the update it is in.
+    fn settle_text_input(self: &Rc<Self>) {
+        let window = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade() {
+                    window.text_input.settle(window.keyboard(), &window.input_handler);
+                }
+            })
+            .detach();
+    }
+
     fn logical_size(&self) -> Size<Pixels> {
         let s = self.device_size.get();
         let scale = self.scale.get();
@@ -287,6 +301,7 @@ impl AndroidWindow {
         gpu_context: GpuContext,
         other: Option<u64>,
         surface: Option<NativeWindow>,
+        executor: ForegroundExecutor,
     ) -> anyhow::Result<Self> {
         // The GPU context is the first window's, made with its surface.
         let atlas = other.and_then(|_| gpu_context.borrow().as_ref().map(|c| Arc::new(WgpuAtlas::from_context(c))));
@@ -311,6 +326,7 @@ impl AndroidWindow {
             back_enabled: Cell::new(false),
             input_handler: CallbackSlot::default(),
             text_input: Default::default(),
+            executor,
             request_frame_callback: CallbackSlot::default(),
             input_callback: CallbackSlot::default(),
             active_status_callback: CallbackSlot::default(),
@@ -403,7 +419,11 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        let settle = self.0.text_input.set_field(input_handler.focus_id());
         self.0.input_handler.set(input_handler);
+        if settle {
+            self.0.settle_text_input();
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
@@ -411,7 +431,9 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
-        self.0.text_input.state_changed(self.0.keyboard(), &self.0.input_handler, change);
+        if self.0.text_input.state_changed(self.0.keyboard(), change) {
+            self.0.settle_text_input();
+        }
     }
 
     fn set_text_input_configuration(&mut self, configuration: gpui::TextInputConfiguration) {
