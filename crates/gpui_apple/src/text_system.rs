@@ -888,7 +888,7 @@ fn fontkit_style(style: FontStyle) -> FontkitStyle {
 // A font's traits as font-kit's `properties()` reads them, without its panics: a trait that is a
 // `CFBoolean` (iOS's zero) or missing reads as zero. The weight and width mappings are font-kit's
 // (`loaders/core_text.rs`), which keeps them private.
-mod lenient_traits {
+pub(crate) mod lenient_traits {
     use core_foundation::{boolean::CFBoolean, number::CFNumber, string::CFStringRef};
     use core_text::{
         font::CTFont,
@@ -909,6 +909,11 @@ mod lenient_traits {
             return n.to_f64();
         }
         value.downcast::<CFBoolean>().map(|b| if bool::from(b) { 1.0 } else { 0.0 })
+    }
+
+    /// The font's weight as CoreText gives it, -1 to 1; zero when it is not a number.
+    pub fn normalized_weight(font: &CTFont) -> f64 {
+        unsafe { number(&font.all_traits(), kCTFontWeightTrait) }.unwrap_or(0.0)
     }
 
     /// `None` when the font has no symbolic traits to read.

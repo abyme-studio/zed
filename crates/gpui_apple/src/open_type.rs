@@ -11,8 +11,8 @@ use core_foundation::{
 };
 use core_foundation_sys::locale::CFLocaleCopyPreferredLanguages;
 use core_text::font_descriptor::{
-    TraitAccessors, kCTFontFamilyNameAttribute, kCTFontItalicTrait, kCTFontSlantTrait,
-    kCTFontTraitsAttribute, kCTFontWeightTrait,
+    kCTFontFamilyNameAttribute, kCTFontItalicTrait, kCTFontSlantTrait, kCTFontTraitsAttribute,
+    kCTFontWeightTrait,
 };
 use core_text::{
     font::{CTFont, cascade_list_for_languages},
@@ -21,6 +21,7 @@ use core_text::{
         kCTFontFeatureSettingsAttribute,
     },
 };
+use crate::text_system::lenient_traits;
 use font_kit::font::Font as FontKitFont;
 use gpui::{FontFallbacks, FontFeatures};
 use objc2_core_text::{kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue};
@@ -105,14 +106,14 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
 fn generate_fallback_array(fallbacks: &FontFallbacks, font: &mut FontKitFont) -> CFMutableArrayRef {
     unsafe {
         let symbolic_traits = font.native_font().symbolic_traits();
-        let all_traits = font.native_font().all_traits();
+        let weight = lenient_traits::normalized_weight(&font.native_font());
 
         let fallback_array = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         for user_fallback in fallbacks.fallback_list() {
             let name = CFString::from(user_fallback.as_str());
 
             let traits_keys = [kCTFontWeightTrait, kCTFontSlantTrait];
-            let weight_value = CFNumber::from(all_traits.normalized_weight());
+            let weight_value = CFNumber::from(weight);
             let slant_value = CFNumber::from(if (symbolic_traits & kCTFontItalicTrait) != 0 {
                 1.0
             } else {
