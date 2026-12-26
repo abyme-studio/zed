@@ -47,6 +47,11 @@ font-kit = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
 
+# An emoji font's vector colors (color_glyph.rs). In a browser its canvas draws the emoji.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+skrifa = { version = "0.40.0", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+
 # Android draws on Vulkan, GL where a device has none (gpui_android).
 [target.'cfg(target_os = "android")'.dependencies]
 wgpu = { workspace = true, features = ["std", "gles", "vulkan", "wgsl"] }
