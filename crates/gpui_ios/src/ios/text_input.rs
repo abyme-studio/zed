@@ -124,6 +124,8 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    /// UIKit is being told of a selection GPUI made.
+    telling_selection: Cell<bool>,
     undo_manager: OnceCell<Retained<UndoManager>>,
     /// The field's text changed since it took the focus: there may be something to undo.
     changed: Cell<bool>,
@@ -258,8 +260,10 @@ define_class!(
                     // GPUI only reports post-edit invalidation. Defer until its
                     // Window borrow is released before UIKit queries the handler.
                     if content_changed { delegate.textWillChange(input); }
+                    let previous = self.ivars().telling_selection.replace(true);
                     delegate.selectionWillChange(input);
                     delegate.selectionDidChange(input);
+                    self.ivars().telling_selection.set(previous);
                     if content_changed { delegate.textDidChange(input); }
                 }
             }
@@ -356,8 +360,13 @@ define_class!(
         #[unsafe(method(setSelectedTextRange:))]
         fn set_selected_text_range(&self, range: Option<&UITextRange>) {
             if let Some(range) = range.and_then(|range| self.validated_range(range)) {
+                // Told of a selection, the keyboard accepts its autocorrection and collapses that
+                // very selection to its end.
+                let telling = self.ivars().telling_selection.get();
                 self.edit(|handler| {
-                    if allowed_range(handler, &range) { handler.set_selected_text_range(range); }
+                    let collapses = telling && range.is_empty()
+                        && handler.selected_text_range(false).is_some_and(|now| !now.range.is_empty() && now.range.end == range.end);
+                    if !collapses && allowed_range(handler, &range) { handler.set_selected_text_range(range); }
                 });
             }
         }
@@ -564,6 +573,7 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            telling_selection: Cell::new(false),
             undo_manager: OnceCell::new(),
             changed: Cell::new(false),
             undone: Cell::new(false),
