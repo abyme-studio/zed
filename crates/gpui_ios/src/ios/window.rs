@@ -14,7 +14,8 @@ use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    DispatchEventResult, DisplayId, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
@@ -779,6 +780,23 @@ impl IosWindowState {
         callback: impl FnOnce(&mut PlatformInputHandler) -> R,
     ) -> Option<R> {
         self.input_handler.with(callback)
+    }
+
+    /// Gives GPUI `key` pressed and let go with `modifiers` held.
+    pub(super) fn press_key(&self, key: &str, modifiers: Modifiers) {
+        let keystroke = Keystroke {
+            modifiers,
+            key: key.into(),
+            key_char: None,
+        };
+        self.input_callback.with(|callback| {
+            callback(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }));
+            callback(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
+        });
     }
 
     /// Notify the window when its UIKit scene becomes active or inactive.
