@@ -4,7 +4,7 @@ use crate::{
     InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, SharedString, Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId,
     TruncateFrom, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
-    register_tooltip_mouse_handlers, set_tooltip_on_window,
+    register_tooltip_mouse_handlers, set_tooltip_on_window, size,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -812,6 +812,68 @@ impl TextLayout {
             let element_state = self.clone();
 
             move |known_dimensions, available_space, window, cx| {
+                // As narrow as it can be without cutting a word, so a box with a largest width, or
+                // a row with too little room, wraps the text instead of growing to its whole line.
+                if known_dimensions.width.is_none()
+                    && matches!(available_space.width, crate::AvailableSpace::MinContent)
+                    && text_style.white_space == WhiteSpace::Normal
+                    && text_style.text_overflow.is_none()
+                {
+                    // An object that takes a narrower line's width keeps no line wide.
+                    let mut least = inline_objects.clone();
+                    for (object, fit) in least.iter_mut().zip(&inline_object_fits) {
+                        if *fit != InlineObjectFit::Overflow {
+                            object.width = Pixels::ZERO;
+                        }
+                    }
+                    let shape = |wrap_width, objects: &[InlineObject], window: &mut Window| {
+                        window
+                            .text_system()
+                            .shape_text_with_options(
+                                text.clone(),
+                                font_size,
+                                &runs,
+                                wrap_width,
+                                text_style.line_clamp,
+                                objects,
+                                text_style.wrap_options(),
+                            )
+                            .log_err()
+                            .unwrap_or_default()
+                    };
+                    let width = shape(None, &least, window)
+                        .iter()
+                        .map(|line| line.min_content_width(text_style.word_break))
+                        .fold(Pixels::ZERO, Pixels::max)
+                        .ceil();
+                    let lines = shape(
+                        Some(width),
+                        &fit_inline_objects(&inline_objects, &inline_object_fits, Some(width)),
+                        window,
+                    );
+                    let height = lines
+                        .iter()
+                        .fold(Pixels::ZERO, |sum, line| sum + line.size(line_height).height);
+                    let answer = (size(width, height), first_baseline(&lines, line_height));
+                    // A text laid out as a root at its narrowest is asked no more, and painted so. With
+                    // no size kept, any other ask is answered anew.
+                    element_state
+                        .0
+                        .borrow_mut()
+                        .get_or_insert_with(|| TextLayoutInner {
+                            len: text.len(),
+                            lines,
+                            line_height,
+                            text_align,
+                            wrap_width: Some(width),
+                            truncate_width: None,
+                            size: None,
+                            bounds: None,
+                            inline_object_slots: Default::default(),
+                        });
+                    return answer;
+                }
+
                 let wrap_width = if text_style.white_space == WhiteSpace::Normal {
                     known_dimensions.width.or(match available_space.width {
                         crate::AvailableSpace::Definite(x) => Some(x),
@@ -845,7 +907,7 @@ impl TextLayout {
 
                 // Only use cached layout if:
                 // 1. We have a cached size
-                // 2. wrap_width matches (or both are None)
+                // 2. wrap_width matches, or there is none and the cached layout is not wrapped
                 // 3. truncate_width is None (if truncate_width is Some, we need to re-layout
                 //    because the previous layout may have been computed without truncation)
                 // 4. the cached layout was not truncated (a truncated layout answers an
@@ -853,7 +915,12 @@ impl TextLayout {
                 //    sizing with whatever width some earlier measure pass happened to use)
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && let Some(size) = text_layout.size
-                    && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && (wrap_width == text_layout.wrap_width
+                        || wrap_width.is_none()
+                            && text_layout
+                                .lines
+                                .iter()
+                                .all(|line| line.wrap_boundaries.is_empty()))
                     && truncate_width.is_none()
                     && text_layout.truncate_width.is_none()
                 {
@@ -1603,6 +1670,190 @@ fn first_baseline(lines: &[WrappedLine], line_height: Pixels) -> Option<Pixels> 
 mod tests {
     use super::*;
     use crate::px;
+
+    struct Narrow {
+        nowrap: bool,
+    }
+
+    /// A picture of 400 px alone in a row of 160, after a box that keeps its size.
+    struct Picture(InlineObjectFit);
+
+    impl crate::Render for Picture {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+            let picture = StyledText::new("\u{fffc}")
+                .with_inline_objects(vec![InlineObject {
+                    range: 0..3,
+                    width: px(400.),
+                    ascent: px(80.),
+                    descent: px(20.),
+                }])
+                .with_inline_object_fits([self.0]);
+            div()
+                .absolute()
+                .flex()
+                .flex_row()
+                .w(px(160.))
+                .child(div().flex_none().size(px(40.)))
+                .child(div().debug_selector(|| "PICTURE".into()).child(picture))
+        }
+    }
+
+    /// A text that keeps its size beside a title, in a row that is itself measured at its narrowest.
+    struct Beside;
+
+    impl crate::Render for Beside {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+            div().w(px(600.)).flex().flex_row().child(
+                div().flex_1().flex().flex_col().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .child(div().flex_1().min_w_0().child("a title"))
+                        .child(
+                            div()
+                                .debug_selector(|| "TIME".into())
+                                .flex_none()
+                                .child("5m ago"),
+                        ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_text_measured_narrow_is_wide_again_where_there_is_room(cx: &mut crate::TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| Beside);
+        cx.run_until_parked();
+        let time = window
+            .update(cx, |_, window, _| window.rendered_frame.debug_bounds["TIME"])
+            .unwrap();
+        let line = cx.open_window(size(px(800.), px(600.)), |_, _| Narrow { nowrap: true });
+        cx.run_until_parked();
+        let one = line
+            .update(cx, |_, window, _| {
+                window.rendered_frame.debug_bounds["TIP"].size.height
+            })
+            .unwrap();
+        assert_eq!(time.size.height, one, "{time:?}");
+    }
+
+    struct Bare;
+
+    impl crate::Render for Bare {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            crate::canvas(
+                |_, window, cx| {
+                    let mut text = crate::IntoElement::into_any_element("a tooltip of its own");
+                    text.layout_as_root(crate::AvailableSpace::min_size(), window, cx);
+                    text.prepaint_at(crate::point(px(0.), px(0.)), window, cx);
+                    text
+                },
+                |_, mut text, window, cx| text.paint(window, cx),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_text_alone_is_laid_out_at_its_narrowest(cx: &mut crate::TestAppContext) {
+        cx.open_window(size(px(800.), px(600.)), |_, _| Bare);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn an_object_that_fits_its_line_keeps_no_row_wide(cx: &mut crate::TestAppContext) {
+        let mut width = |fit| {
+            let window = cx.open_window(size(px(800.), px(600.)), |_, _| Picture(fit));
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds["PICTURE"].size.width
+                })
+                .unwrap()
+        };
+        assert_eq!(width(InlineObjectFit::Scale), px(120.));
+        assert_eq!(width(InlineObjectFit::Overflow), px(400.));
+    }
+
+    impl crate::Render for Narrow {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+            let text = "some words that are wider than the box which holds them";
+            let label = |name: &'static str| {
+                let label = div().debug_selector(move || name.into()).child(text);
+                if self.nowrap {
+                    label.whitespace_nowrap()
+                } else {
+                    label
+                }
+            };
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .flex()
+                        .flex_row()
+                        .max_w(px(160.))
+                        .child(label("TIP")),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(300.))
+                        .flex()
+                        .flex_row()
+                        .w(px(160.))
+                        .child(label("CELL"))
+                        .child(
+                            div()
+                                .debug_selector(|| "AFTER".into())
+                                .flex_none()
+                                .size(px(40.)),
+                        ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn a_text_is_as_narrow_as_its_longest_word(cx: &mut crate::TestAppContext) {
+        let mut bounds = |nowrap| {
+            let window = cx.open_window(size(px(800.), px(600.)), |_, _| Narrow { nowrap });
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| {
+                    ["TIP", "CELL", "AFTER"]
+                        .map(|name| window.rendered_frame.debug_bounds[name])
+                })
+                .unwrap()
+        };
+        let [tip, cell, after] = bounds(false);
+        assert!(tip.size.width <= px(160.), "{tip:?}");
+        assert!(cell.size.width <= px(120.), "{cell:?}");
+        assert!(after.right() <= px(160.), "{after:?}");
+        assert!(cell.size.height > tip.size.height, "{cell:?} {tip:?}");
+        // One that never wraps is its whole line still.
+        let [tip, _, after] = bounds(true);
+        assert!(tip.size.width > px(160.), "{tip:?}");
+        assert!(after.right() > px(160.), "{after:?}");
+    }
 
     #[test]
     fn test_into_element_for() {

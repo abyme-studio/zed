@@ -7,7 +7,7 @@ use itertools::Itertools;
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     cell::RefCell,
     hash::{Hash, Hasher},
     ops::Range,
@@ -401,6 +401,42 @@ impl LineLayout {
             .iter()
             .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
             .is_sorted()
+    }
+
+    /// The width of the widest part no line may break in, a word mostly: no wrap width makes a line
+    /// narrower without cutting one. The spaces a line may break after hang past its end.
+    pub(crate) fn min_content_width(
+        &self,
+        text: &str,
+        inline_objects: &[InlineObject],
+        word_break: WordBreak,
+    ) -> Pixels {
+        // An object holds to the words beside it, as `compute_wrap_boundaries_with_inline_objects` has it.
+        let mut source = Cow::Borrowed(text);
+        for object in inline_objects {
+            source
+                .to_mut()
+                .replace_range(object.range.clone(), &"a".repeat(object.range.len()));
+        }
+        let breaks: Vec<usize> = match word_break {
+            WordBreak::Normal => LineWrapper::break_indices(&source).collect(),
+            WordBreak::BreakAll => source.grapheme_indices(true).map(|(ix, _)| ix).collect(),
+        };
+        let mut widest = Pixels::ZERO;
+        // The part the last glyph is in, and where on the line it starts.
+        let mut part = (usize::MAX, Pixels::ZERO);
+        let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs).peekable();
+        while let Some(glyph) = glyphs.next() {
+            let ix = breaks.partition_point(|at| *at <= glyph.index);
+            if part.0 != ix {
+                part = (ix, glyph.position.x);
+            }
+            if source.as_bytes().get(glyph.index) != Some(&b' ') {
+                let end = glyphs.peek().map_or(self.width, |next| next.position.x);
+                widest = widest.max(end - part.1);
+            }
+        }
+        widest
     }
 
     /// The byte each row starts at when the text is cut at `wrap_width` in its own order.

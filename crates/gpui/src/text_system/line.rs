@@ -1,6 +1,6 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
+    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WordBreak, WrapBoundary,
     WrappedLineLayout, WrappedRowLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
@@ -468,6 +468,15 @@ impl WrappedLine {
     /// The length of the underlying, unwrapped layout, in utf-8 bytes.
     pub fn len(&self) -> usize {
         self.layout.len()
+    }
+
+    /// The width of the widest part of this line that no wrap width breaks, a word mostly.
+    pub(crate) fn min_content_width(&self, word_break: WordBreak) -> Pixels {
+        self.layout.unwrapped_layout.min_content_width(
+            &self.text,
+            self.layout.inline_objects(),
+            word_break,
+        )
     }
 
     /// Paint this line of text to the window.
