@@ -819,10 +819,11 @@ impl TextLayout {
                     && text_style.white_space == WhiteSpace::Normal
                     && text_style.text_overflow.is_none()
                 {
-                    // An object that takes a narrower line's width keeps no line wide.
+                    // One made smaller with its line, a picture, keeps no line wide. One cut or wrapped in
+                    // a narrower one would lose its words, so it counts whole.
                     let mut least = inline_objects.clone();
                     for (object, fit) in least.iter_mut().zip(&inline_object_fits) {
-                        if *fit != InlineObjectFit::Overflow {
+                        if *fit == InlineObjectFit::Scale {
                             object.width = Pixels::ZERO;
                         }
                     }
@@ -1785,6 +1786,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(width(InlineObjectFit::Scale), px(120.));
+        assert_eq!(width(InlineObjectFit::Narrow), px(400.));
         assert_eq!(width(InlineObjectFit::Overflow), px(400.));
     }
 
