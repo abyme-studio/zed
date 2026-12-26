@@ -1,13 +1,15 @@
 //! A key that another view in the window has: AppKit asks GPUI's view to perform it as a key
 //! equivalent first, and it must not reach that view's input context, which would write an arrow
-//! key's own character into the other view's text. AppKit makes a window on the main thread alone,
+//! key's own character into the other view's text. Nor must a Cmd key while a word is composed: the
+//! input method would keep it from the app. AppKit makes a window on the main thread alone,
 //! so this test has no harness. The window is never shown.
 
 #[cfg(target_os = "macos")]
 fn main() {
     use gpui::{
-        AppContext, Application, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyDownEvent, Render, Styled, Window, WindowOptions, div,
+        App, AppContext, Application, Bounds, Context, FocusHandle, InputHandler,
+        InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
+        Styled, UTF16Selection, Window, WindowOptions, canvas, div,
     };
     use objc2::{
         class, msg_send,
@@ -17,9 +19,10 @@ fn main() {
     use objc2_foundation::{NSPoint, NSString};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
+        ops::Range,
         ptr,
         rc::Rc,
-        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
 
     // cargo nextest asks a test binary for its tests, and takes only this form.
@@ -34,17 +37,99 @@ fn main() {
     static HEARD: AtomicUsize = AtomicUsize::new(0);
     static ASKED: AtomicUsize = AtomicUsize::new(0);
 
+    static COMPOSING: AtomicBool = AtomicBool::new(false);
+
+    /// A field whose text is one letter, being composed while `COMPOSING`.
+    struct Field;
+
+    impl InputHandler for Field {
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<UTF16Selection> {
+            Some(UTF16Selection {
+                range: 1..1,
+                reversed: false,
+            })
+        }
+
+        fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+            COMPOSING.load(SeqCst).then_some(0..1)
+        }
+
+        fn text_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<String> {
+            None
+        }
+
+        fn replace_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+        fn bounds_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: Point<Pixels>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
     struct Page(FocusHandle);
 
     impl Render for Page {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let focus = self.0.clone();
             div()
                 .track_focus(&self.0)
                 .on_key_down(|event: &KeyDownEvent, _, _| {
-                    assert_eq!(event.keystroke.key, "left");
+                    let key = if event.keystroke.modifiers.platform {
+                        "k"
+                    } else {
+                        "left"
+                    };
+                    assert_eq!(event.keystroke.key, key);
                     HEARD.fetch_add(1, SeqCst);
                 })
                 .size_full()
+                .child(canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| window.handle_input(&focus, Field, cx),
+                ))
         }
     }
 
@@ -115,20 +200,23 @@ fn main() {
                 let _: () = msg_send![beside, addSubview: field];
 
                 let left = NSString::from_str("\u{f702}");
-                // Pressed as the hardware's: with fn and the numeric pad.
-                let press = |timestamp: f64| {
+                let letter = NSString::from_str("k");
+                // The arrow as the hardware's: with fn and the numeric pad.
+                let left = (&*left, (1usize << 23) | (1 << 21), 123u16);
+                let command_k = (&*letter, 1usize << 20, 40u16);
+                let press = |(characters, modifiers, code): (&NSString, usize, u16)| {
                     let event: *mut AnyObject = msg_send![
                         class!(NSEvent),
                         keyEventWithType: 10usize,
                         location: NSPoint::new(0., 0.),
-                        modifierFlags: (1usize << 23) | (1 << 21),
-                        timestamp: timestamp,
+                        modifierFlags: modifiers,
+                        timestamp: 1f64,
                         windowNumber: 0isize,
                         context: ptr::null_mut::<AnyObject>(),
-                        characters: &*left,
-                        charactersIgnoringModifiers: &*left,
+                        characters: characters,
+                        charactersIgnoringModifiers: characters,
                         isARepeat: false,
-                        keyCode: 123u16
+                        keyCode: code
                     ];
                     let performed: bool = msg_send![native_window, performKeyEquivalent: event];
                     assert!(!performed, "nothing here takes the key");
@@ -139,7 +227,7 @@ fn main() {
                     assert!(took);
                     HEARD.store(0, SeqCst);
                     ASKED.store(0, SeqCst);
-                    press(1.);
+                    press(left);
                     assert_eq!(HEARD.load(SeqCst), 1, "GPUI hears the key once");
                     assert_eq!(
                         ASKED.load(SeqCst) > 0,
@@ -147,8 +235,23 @@ fn main() {
                         "its input context is asked only while its view has the keys"
                     );
                 }
+
+                // The view has the keys here, and its field a word begun.
+                COMPOSING.store(true, SeqCst);
+                for (key, asked) in [(left, true), (command_k, false)] {
+                    HEARD.store(0, SeqCst);
+                    ASKED.store(0, SeqCst);
+                    press(key);
+                    assert_eq!(HEARD.load(SeqCst), 1, "GPUI hears the key once");
+                    assert_eq!(
+                        ASKED.load(SeqCst) > 0,
+                        asked,
+                        "a word being composed has every key but Cmd's first"
+                    );
+                }
             }
             println!("a key another view has stays out of the input context ... ok");
+            println!("a Cmd key in a composed word stays out of it too ... ok");
             std::process::exit(0);
         })
         .detach();

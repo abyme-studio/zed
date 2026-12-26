@@ -3186,7 +3186,9 @@ extern "C" fn handle_key_event(
             // however we skip keys with control or the input handler adds control-characters to the buffer.
             // and keys with function, as the input handler swallows them.
             // and keys with platform (Cmd), so that Cmd+key events (e.g. Cmd+`) are not
-            // consumed by the IME on non-QWERTY / dead-key layouts.
+            // consumed by the IME on non-QWERTY / dead-key layouts, nor while composing: the Japanese
+            // IME drops them there and the Chinese one types their letter, where AppKit's own text
+            // view has the menu hear them first.
             // We also send printable keys to the IME first when an IME input source (e.g. Japanese,
             // Korean, Chinese) is active and the input handler accepts text input. This prevents
             // multi-stroke keybindings like `jj` from intercepting keys that the IME should compose
@@ -3207,7 +3209,7 @@ extern "C" fn handle_key_event(
                 })
                 .unwrap_or(false);
 
-            if is_composing
+            if (is_composing && !key_down_event.keystroke.modifiers.platform)
                 || is_ime_printable_key
                 || (key_down_event.keystroke.key_char.is_none()
                     && !key_down_event.keystroke.modifiers.control
