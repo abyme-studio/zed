@@ -525,9 +525,7 @@ impl Element for Img {
         // Only an image in view asks for its next frame, and only once that one is due.
         if let Some(remaining) = layout_state.remaining
             && let Some(global_id) = global_id
-            && window
-                .drawn_bounds(bounds)
-                .intersects(&window.content_mask().bounds)
+            && bounds.intersects(&window.content_mask().bounds)
         {
             let current_view = window.current_view();
             let next_frame = window.spawn(cx, async move |cx| {
@@ -810,7 +808,7 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use crate::{IntoElement, ParentElement as _, TestAppContext, Transformation, canvas, div, point, px, size};
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
 
@@ -1095,18 +1093,25 @@ mod tests {
     struct Animated {
         image: Arc<RenderImage>,
         top: Pixels,
+        /// How far a transformation moves the image's box down.
+        moved: Pixels,
         renders: usize,
     }
 
     impl crate::Render for Animated {
         fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
             self.renders += 1;
-            div().relative().size_full().overflow_hidden().child(
-                img(ImageSource::Render(self.image.clone()))
-                    .id(TEST_IMG_ID)
-                    .absolute()
-                    .top(self.top)
-                    .size(px(10.)),
+            let image = img(ImageSource::Render(self.image.clone()))
+                .id(TEST_IMG_ID)
+                .absolute()
+                .top(self.top)
+                .size(px(10.));
+            div().size_full().overflow_hidden().child(
+                div()
+                    .relative()
+                    .size_full()
+                    .transform(Transformation::translate(point(px(0.), self.moved)))
+                    .child(image),
             )
         }
     }
@@ -1126,6 +1131,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| Animated {
             image,
             top: px(0.),
+            moved: px(0.),
             renders: 0,
         });
         cx.update(|window, _| window.activate_window());
@@ -1151,7 +1157,16 @@ mod tests {
         assert_eq!(renders(cx), 0, "out of view");
 
         view.update(cx, |view, cx| {
+            view.top = px(5000.);
+            view.moved = px(-5000.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(renders(cx) >= 18, "moved into view by a transformation");
+
+        view.update(cx, |view, cx| {
             view.top = px(0.);
+            view.moved = px(0.);
             cx.notify();
         });
         cx.run_until_parked();
