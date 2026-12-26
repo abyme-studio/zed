@@ -144,6 +144,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -172,6 +173,7 @@ impl ShapedLine {
         paint_line_background(
             origin,
             &self.layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -404,6 +406,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
+            "",
             line_height,
             align,
             align_width,
@@ -437,6 +440,7 @@ impl LineLayout {
         paint_line_background(
             origin,
             self,
+            "",
             line_height,
             align,
             align_width,
@@ -489,6 +493,7 @@ impl WrappedLine {
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -529,6 +534,7 @@ impl WrappedLine {
         paint_line_background(
             origin,
             &self.layout.unwrapped_layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -546,6 +552,7 @@ impl WrappedLine {
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -590,6 +597,7 @@ fn paint_line(
                 px(0.0),
                 &align,
                 layout,
+                text,
                 wraps.peek(),
             ),
             origin.y,
@@ -675,6 +683,7 @@ fn paint_line(
                         glyph.position.x,
                         &align,
                         layout,
+                        text,
                         wraps.peek(),
                     );
                     glyph_origin.y = next_row_origin_y;
@@ -847,6 +856,7 @@ fn has_background(decoration_runs: &[DecorationRun]) -> bool {
 fn paint_line_background(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -873,6 +883,7 @@ fn paint_line_background(
                 px(0.0),
                 &align,
                 layout,
+                text,
                 wraps.peek(),
             ),
             origin.y,
@@ -929,6 +940,7 @@ fn paint_line_background(
                         glyph.position.x,
                         &align,
                         layout,
+                        text,
                         wraps.peek(),
                     );
                     glyph_origin.y = next_row_origin_y;
@@ -1013,15 +1025,18 @@ fn aligned_origin_x(
     last_glyph_x: Pixels,
     align: &TextAlign,
     layout: &LineLayout,
+    text: &str,
     wrap_boundary: Option<&&WrapBoundary>,
 ) -> Pixels {
-    let end_of_line = if let Some(WrapBoundary { run_ix, glyph_ix }) = wrap_boundary {
-        layout.runs[*run_ix].glyphs[*glyph_ix].position.x
-    } else {
-        layout.width
+    if matches!(align, TextAlign::Left) {
+        return origin.x;
+    }
+    let end_of_line = match wrap_boundary {
+        Some(boundary) => layout.row_end_x(boundary, text),
+        None => layout.width,
     };
 
-    let line_width = end_of_line - last_glyph_x;
+    let line_width = (end_of_line - last_glyph_x).max(px(0.));
 
     match align {
         TextAlign::Left => origin.x,
@@ -1356,6 +1371,7 @@ mod tests {
                 paint_line(
                     origin,
                     &wrapped.unwrapped_layout,
+                    &wrapped.text,
                     line_height,
                     TextAlign::Left,
                     Some(px(16.)),
