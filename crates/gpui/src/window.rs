@@ -5185,8 +5185,12 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let a11y = self.a11y.checkpoint();
         let result = f(self);
         if result.is_err() {
+            if let Some(checkpoint) = a11y {
+                self.a11y.rollback(checkpoint);
+            }
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -8263,6 +8267,44 @@ impl Window {
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
+    }
+
+    /// Builds the accessibility tree from the next frame on, as if an assistive technology had
+    /// started to listen.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_accessibility_activation(&mut self) {
+        self.a11y.activate();
+        self.refresh();
+    }
+
+    /// The last frame's accessibility nodes, and the focused one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn accessibility_nodes(
+        &self,
+    ) -> (
+        Vec<(accesskit::NodeId, accesskit::Node)>,
+        Option<accesskit::NodeId>,
+    ) {
+        self.a11y.reported()
+    }
+
+    /// Has `node` do `action`, as an assistive technology asks it to.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_accessibility_action(
+        &mut self,
+        node: accesskit::NodeId,
+        action: accesskit::Action,
+        cx: &mut App,
+    ) {
+        self.handle_a11y_action(
+            accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: node,
+                data: None,
+            },
+            cx,
+        );
     }
 
     /// Register a listener for an accessibility action on a specific node.
@@ -12170,10 +12212,9 @@ mod tests {
         });
         window
             .update(cx, |_, window, cx| {
-                window.a11y.activate();
+                window.simulate_accessibility_activation();
                 let focus = rows[1].read(cx).focus.clone();
                 window.focus(&focus, cx);
-                window.refresh();
             })
             .expect("listen to the window");
         cx.run_until_parked();
@@ -12182,7 +12223,7 @@ mod tests {
         let seen = |cx: &mut TestAppContext| -> (Seen, Option<accesskit::NodeId>) {
             cx.run_until_parked();
             window
-                .update(cx, |_, window, _| window.a11y.reported())
+                .update(cx, |_, window, _| window.accessibility_nodes())
                 .expect("read the tree")
         };
         let sorted = |mut nodes: Seen| {
@@ -12242,13 +12283,9 @@ mod tests {
         // A reused node still does what it offers.
         window
             .update(cx, |_, window, cx| {
-                window.handle_a11y_action(
-                    accesskit::ActionRequest {
-                        action: accesskit::Action::Expand,
-                        target_tree: accesskit::TreeId::ROOT,
-                        target_node: focus.unwrap(),
-                        data: None,
-                    },
+                window.simulate_accessibility_action(
+                    focus.unwrap(),
+                    accesskit::Action::Expand,
                     cx,
                 );
             })

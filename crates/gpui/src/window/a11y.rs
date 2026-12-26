@@ -311,6 +311,36 @@ impl A11y {
         }
     }
 
+    /// Where the tree stands, for [`Self::rollback`].
+    pub(crate) fn checkpoint(&self) -> Option<A11yCheckpoint> {
+        self.is_active().then(|| A11yCheckpoint {
+            nodes: self.nodes.all_nodes.len(),
+            children: self
+                .nodes
+                .nodes_stack
+                .last()
+                .map_or(0, |node| node.children().len()),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+        })
+    }
+
+    /// Take back what was reported since `checkpoint`, so it can be reported
+    /// anew: the same nodes are open as then.
+    pub(crate) fn rollback(&mut self, checkpoint: A11yCheckpoint) {
+        for (id, _) in self.nodes.all_nodes.drain(checkpoint.nodes..) {
+            self.nodes.seen_ids.remove(&id);
+            self.focus_ids.remove(&id);
+            self.node_bounds.remove(&id);
+        }
+        if let Some(parent) = self.nodes.nodes_stack.last_mut() {
+            let children = parent.children()[..checkpoint.children].to_vec();
+            parent.set_children(children);
+        }
+        self.nodes.focus = checkpoint.focus;
+        self.nodes.active_descendant = checkpoint.active_descendant;
+    }
+
     /// Report again the nodes a view reported in the last frame, which this
     /// frame reuses rather than rendering it: `range` is what
     /// [`Self::node_index`] was before and after it. They go under the node now
@@ -403,16 +433,24 @@ impl A11y {
     }
 
     /// As if an assistive technology had started to listen.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn activate(&self) {
         self.active_flag.store(true, Ordering::SeqCst);
     }
 
     /// The last frame's nodes, and the focused one.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reported(&self) -> (Vec<(NodeId, accesskit::Node)>, Option<NodeId>) {
         (self.nodes.all_nodes.clone(), self.nodes.focus)
     }
+}
+
+/// See [`A11y::checkpoint`].
+pub(crate) struct A11yCheckpoint {
+    nodes: usize,
+    children: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
 }
 
 /// What a frame reported, kept while the next one is drawn.
@@ -789,6 +827,40 @@ mod tests {
         let mut builder = A11yNodeBuilder::new();
         builder.begin_frame(None);
         builder
+    }
+
+    /// What a rolled back attempt reported can be reported again, once.
+    #[test]
+    fn rollback_takes_back_what_was_reported() {
+        let mut a11y = new_a11y();
+        a11y.sync_active_flag();
+        let (list, kept, row, button) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+        assert!(a11y.nodes.push(list, test_node()));
+        assert!(a11y.nodes.push_leaf(kept, test_node()));
+        let attempt = |a11y: &mut A11y| {
+            assert!(a11y.nodes.push(row, test_node()));
+            assert!(a11y.nodes.push_leaf(button, test_node()));
+            a11y.set_focusable(button, FocusId::default());
+            a11y.set_focus(button);
+            a11y.nodes.pop();
+        };
+
+        let checkpoint = a11y.checkpoint().unwrap();
+        attempt(&mut a11y);
+        a11y.rollback(checkpoint);
+        assert_eq!(a11y.node_index(), 1);
+        assert!(a11y.nodes.focus.is_none());
+
+        attempt(&mut a11y);
+        a11y.nodes.pop();
+        let update = a11y.nodes.finalize();
+        let children = |id| {
+            let node = update.nodes.iter().find(|(n, _)| *n == id);
+            node.unwrap().1.children().to_vec()
+        };
+        assert_eq!(children(list), [kept, row]);
+        assert_eq!(children(row), [button]);
+        assert_eq!(update.focus, button);
     }
 
     fn new_a11y() -> A11y {
