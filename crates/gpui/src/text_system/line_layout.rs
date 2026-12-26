@@ -138,6 +138,23 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        if self.is_reordered() {
+            let clusters = self.clusters();
+            let Some(at) = clusters
+                .iter()
+                .find(|cluster| x < cluster.x.end)
+                .or(clusters.iter().max_by_key(|cluster| cluster.index))
+            else {
+                return 0;
+            };
+            let right_half = x > (at.x.start + at.x.end) / 2.;
+            return if right_half == at.right_to_left {
+                at.index
+            } else {
+                at.end
+            };
+        }
+
         let mut prev_index = 0;
         let mut prev_x = px(0.);
 
@@ -168,6 +185,21 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        if self.is_reordered() {
+            // Where the character begins, which is its right edge in Arabic; past the last one,
+            // where that ends.
+            let clusters = self.clusters();
+            let next = clusters
+                .iter()
+                .filter(|cluster| cluster.index >= index)
+                .min_by_key(|cluster| cluster.index);
+            return match (next, clusters.iter().max_by_key(|cluster| cluster.index)) {
+                (Some(next), _) => next.edge(next.right_to_left),
+                (None, Some(last)) => last.edge(!last.right_to_left),
+                (None, None) => self.width,
+            };
+        }
+
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -324,6 +356,120 @@ impl LineLayout {
         narrowest
     }
 
+    /// The clusters of a reordered line from left to right, each with the way it is read.
+    fn clusters(&self) -> Vec<Cluster> {
+        let mut clusters: Vec<Cluster> = Vec::new();
+        for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
+            if let Some(last) = clusters.last_mut() {
+                last.x.end = glyph.position.x;
+                if last.index == glyph.index {
+                    continue;
+                }
+            }
+            clusters.push(Cluster {
+                index: glyph.index,
+                end: self.len,
+                x: glyph.position.x..self.width,
+                right_to_left: false,
+            });
+        }
+        let mut order: Vec<usize> = (0..clusters.len()).collect();
+        order.sort_unstable_by_key(|&ix| clusters[ix].index);
+        // A neighbour in the text that is a neighbour on the line says the way: the character
+        // after it, or before it at the end of a stretch.
+        for (nth, &ix) in order.iter().enumerate() {
+            let after = order.get(nth + 1).copied();
+            let before = nth.checked_sub(1).map(|nth| order[nth]);
+            clusters[ix].right_to_left = if after == Some(ix + 1) {
+                false
+            } else if after.is_some_and(|after| after + 1 == ix) {
+                true
+            } else {
+                before == Some(ix + 1)
+            };
+            if let Some(after) = after {
+                clusters[ix].end = clusters[after].index;
+            }
+        }
+        clusters
+    }
+
+    /// Whether some glyph stands before one of an earlier character, as right to left text's do.
+    fn is_reordered(&self) -> bool {
+        !self
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .is_sorted()
+    }
+
+    /// The byte each row starts at when the text is cut at `wrap_width` in its own order.
+    fn row_starts(
+        &self,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        inline_objects: &[InlineObject],
+        word_break: WordBreak,
+    ) -> SmallVec<[usize; 4]> {
+        // Each cluster's width, by its first byte.
+        let mut widths: std::collections::BTreeMap<usize, Pixels> = Default::default();
+        let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs).peekable();
+        while let Some(glyph) = glyphs.next() {
+            let end = glyphs.peek().map_or(self.width, |next| next.position.x);
+            *widths.entry(glyph.index).or_default() += end - glyph.position.x;
+        }
+        // An object holds to the words beside it, as `compute_wrap_boundaries_with_inline_objects` has it.
+        let mut source = text.to_string();
+        for object in inline_objects {
+            source.replace_range(object.range.clone(), &"a".repeat(object.range.len()));
+        }
+        let breaks: Vec<usize> = match word_break {
+            WordBreak::Normal => LineWrapper::break_indices(&source)
+                .filter(|index| *index > 0 && widths.contains_key(index))
+                .collect(),
+            WordBreak::BreakAll => widths.keys().copied().filter(|index| *index > 0).collect(),
+        };
+
+        let mut starts: SmallVec<[usize; 4]> = SmallVec::from_slice(&[0]);
+        let mut row = Pixels::ZERO;
+        let mut start = 0;
+        for end in breaks.into_iter().chain([source.len()]) {
+            if start == end {
+                continue;
+            }
+            let width = |range: Range<usize>| {
+                widths
+                    .range(range)
+                    .fold(Pixels::ZERO, |sum, (_, width)| sum + *width)
+            };
+            // A space past the edge hangs: it never takes its word to the next row.
+            let solid = width(start..start + source[start..end].trim_end_matches(' ').len());
+            if row > Pixels::ZERO && row + solid > wrap_width {
+                starts.push(start);
+                row = Pixels::ZERO;
+            }
+            if solid > wrap_width {
+                // A word wider than the row is cut between its clusters.
+                for (&index, &width) in widths.range(start..end) {
+                    if row > Pixels::ZERO
+                        && row + width > wrap_width
+                        && source.as_bytes()[index] != b' '
+                    {
+                        starts.push(index);
+                        row = Pixels::ZERO;
+                    }
+                    row += width;
+                }
+            } else {
+                row += width(start..end);
+            }
+            start = end;
+        }
+        starts.truncate(max_lines.unwrap_or(usize::MAX).max(1));
+        starts
+    }
+
     fn compute_wrap_boundaries_with_inline_objects(
         &self,
         text: &str,
@@ -462,6 +608,36 @@ impl LineLayout {
     }
 }
 
+/// One or more characters shaped as one, on a line that holds right to left letters.
+struct Cluster {
+    /// Its first byte, and the byte after it.
+    index: usize,
+    end: usize,
+    x: Range<Pixels>,
+    right_to_left: bool,
+}
+
+impl Cluster {
+    fn edge(&self, right: bool) -> Pixels {
+        if right { self.x.end } else { self.x.start }
+    }
+}
+
+/// Whether `c` is a letter of a script written right to left: Hebrew, Arabic and its kin, and the
+/// blocks Unicode keeps for others of them.
+fn is_right_to_left(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}' | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+}
+
+/// Unicode's zero width joiner: the letter beside it takes the shape it has beside another.
+const JOINER: &str = "\u{200D}";
+
+/// Whether `index` is between two right to left letters of one word.
+fn is_joined_at(text: &str, index: usize) -> bool {
+    let is_letter = |c: Option<char>| c.is_some_and(|c| c.is_alphabetic() && is_right_to_left(c));
+    is_letter(text[..index].chars().next_back()) && is_letter(text[index..].chars().next())
+}
+
 /// A line of text that has been wrapped to fit a given width
 #[derive(Default, Debug)]
 pub struct WrappedLineLayout {
@@ -476,6 +652,10 @@ pub struct WrappedLineLayout {
 
     /// Inline objects embedded in this line, if any.
     pub(crate) inline_objects: Option<Arc<[InlineObject]>>,
+
+    /// Whether the rows were shaped one by one, as text that holds right to left letters is: a
+    /// row's first glyph is then not always its first character.
+    pub(crate) rows_reordered: bool,
 }
 
 /// A boundary at which a line was wrapped
@@ -488,6 +668,27 @@ pub struct WrapBoundary {
 }
 
 impl WrappedLineLayout {
+    /// The byte index the row after `boundary_ix` starts at, and its left edge in the unwrapped layout.
+    fn row_start(&self, boundary_ix: usize) -> (usize, Pixels) {
+        let boundary = self.wrap_boundaries[boundary_ix];
+        let runs = &self.unwrapped_layout.runs;
+        let glyph = &runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+        if !self.rows_reordered {
+            return (glyph.index, glyph.position.x);
+        }
+        // Every row starts a run of its own, so its glyphs are those of whole runs.
+        let end = self
+            .wrap_boundaries
+            .get(boundary_ix + 1)
+            .map_or(runs.len(), |next| next.run_ix);
+        let index = runs[boundary.run_ix..end]
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .min()
+            .unwrap_or(glyph.index);
+        (index, glyph.position.x)
+    }
+
     /// The length of the underlying text, in utf8 bytes.
     pub fn len(&self) -> usize {
         self.unwrapped_layout.len
@@ -535,14 +736,8 @@ impl WrappedLineLayout {
         let mut current_y = Pixels::ZERO;
         let mut object_cursor = 0;
 
-        let row_ends = self
-            .wrap_boundaries
-            .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                (glyph.index, glyph.position.x)
-            })
+        let row_ends = (0..self.wrap_boundaries.len())
+            .map(|boundary_ix| self.row_start(boundary_ix))
             .chain([(self.len(), self.unwrapped_layout.width)]);
 
         for (row_end_index, row_end_x) in row_ends {
@@ -702,14 +897,11 @@ impl WrappedLineLayout {
             let wrapped_line_start_index;
             let wrapped_line_start_x;
             if wrapped_line_ix > 0 {
-                let Some(line_start_boundary) = self.wrap_boundaries.get(wrapped_line_ix - 1)
-                else {
+                if wrapped_line_ix > self.wrap_boundaries.len() {
                     return Err(0);
-                };
-                let run = &self.unwrapped_layout.runs[line_start_boundary.run_ix];
-                let glyph = &run.glyphs[line_start_boundary.glyph_ix];
-                wrapped_line_start_index = glyph.index;
-                wrapped_line_start_x = glyph.position.x;
+                }
+                (wrapped_line_start_index, wrapped_line_start_x) =
+                    self.row_start(wrapped_line_ix - 1);
             } else {
                 wrapped_line_start_index = 0;
                 wrapped_line_start_x = Pixels::ZERO;
@@ -718,12 +910,7 @@ impl WrappedLineLayout {
             let wrapped_line_end_index;
             let wrapped_line_end_x;
             if wrapped_line_ix < self.wrap_boundaries.len() {
-                let next_wrap_boundary_ix = wrapped_line_ix;
-                let next_wrap_boundary = self.wrap_boundaries[next_wrap_boundary_ix];
-                let run = &self.unwrapped_layout.runs[next_wrap_boundary.run_ix];
-                let glyph = &run.glyphs[next_wrap_boundary.glyph_ix];
-                wrapped_line_end_index = glyph.index;
-                wrapped_line_end_x = glyph.position.x;
+                (wrapped_line_end_index, wrapped_line_end_x) = self.row_start(wrapped_line_ix);
             } else {
                 wrapped_line_end_index = self.unwrapped_layout.len;
                 wrapped_line_end_x = self.unwrapped_layout.width;
@@ -738,6 +925,20 @@ impl WrappedLineLayout {
 
         let mut position_in_unwrapped_line = position;
         position_in_unwrapped_line.x += wrapped_line_start_x;
+        if self.rows_reordered {
+            // Past either edge is the character there, whichever way it is read.
+            let within =
+                position.x >= Pixels::ZERO && position_in_unwrapped_line.x < wrapped_line_end_x;
+            let x = position_in_unwrapped_line
+                .x
+                .clamp(wrapped_line_start_x, wrapped_line_end_x - px(0.01));
+            let index = if closest || !within {
+                self.unwrapped_layout.closest_index_for_x(x)
+            } else {
+                self.unwrapped_layout.index_for_x(x).unwrap_or(0)
+            };
+            return if within { Ok(index) } else { Err(index) };
+        }
         if position_in_unwrapped_line.x < wrapped_line_start_x {
             Err(wrapped_line_start_index)
         } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
@@ -763,7 +964,9 @@ impl WrappedLineLayout {
             for row in self.wrapped_rows(line_height) {
                 if index < row.byte_range.start {
                     break;
-                } else if index > row.byte_range.end {
+                } else if index > row.byte_range.end
+                    || (self.rows_reordered && index == row.byte_range.end && index < self.len())
+                {
                     continue;
                 } else {
                     let x = self.unwrapped_layout.x_for_index(index) - row.unwrapped_x_range.start;
@@ -774,25 +977,25 @@ impl WrappedLineLayout {
         }
 
         let mut line_start_ix = 0;
-        let line_end_indices = self
-            .wrap_boundaries
-            .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
-            })
+        let line_end_indices = (0..self.wrap_boundaries.len())
+            .map(|boundary_ix| self.row_start(boundary_ix).0)
             .chain([self.len()])
             .enumerate();
         for (ix, line_end_ix) in line_end_indices {
             let line_y = ix as f32 * line_height;
             if index < line_start_ix {
                 break;
-            } else if index > line_end_ix {
+            } else if index > line_end_ix
+                // A row's end and the next one's start are two places in a reordered line.
+                || (self.rows_reordered && index == line_end_ix && ix < self.wrap_boundaries.len())
+            {
                 line_start_ix = line_end_ix;
                 continue;
             } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
+                let line_start_x = match ix.checked_sub(1) {
+                    Some(boundary_ix) => self.row_start(boundary_ix).1,
+                    None => Pixels::ZERO,
+                };
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
                 return Some(point(x, line_y));
             }
@@ -1008,7 +1211,26 @@ impl LineLayoutCache {
                 });
                 unwrapped_layout = Arc::new(layout);
             }
+            let by_rows = wrap_width
+                .filter(|width| unwrapped_layout.width > *width && unwrapped_layout.is_reordered())
+                .and_then(|width| {
+                    self.layout_rows(
+                        &unwrapped_layout,
+                        &text,
+                        font_size,
+                        runs,
+                        width,
+                        max_lines,
+                        inline_objects,
+                        wrap_options.word_break,
+                    )
+                });
+            let rows_reordered = by_rows.is_some();
             let wrap_boundaries = match wrap_width {
+                _ if let Some((by_rows, boundaries)) = by_rows => {
+                    unwrapped_layout = Arc::new(by_rows);
+                    boundaries
+                }
                 Some(wrap_width) => unwrapped_layout.wrap(
                     text.as_ref(),
                     wrap_width,
@@ -1026,6 +1248,7 @@ impl LineLayoutCache {
                 wrap_boundaries,
                 wrap_width,
                 inline_objects: inline_objects_arc.clone(),
+                rows_reordered,
             });
             let key = Arc::new(CacheKey {
                 text,
@@ -1046,6 +1269,129 @@ impl LineLayoutCache {
 
             layout
         }
+    }
+
+    /// Lays out text that holds right to left letters over several rows. Its glyphs stand in the
+    /// order they are read by eye, so cutting the one long line at a width would put its last words
+    /// on its first row: the rows are cut in the text's own order, as UAX #9 has it (L1 to L2 after
+    /// the lines are known), and each is shaped by itself, in the paragraph's direction. The layout
+    /// answered has the rows one after another, as a cut line has. None when it takes one row, or
+    /// holds a tab, whose stops are measured over the whole line.
+    fn layout_rows(
+        &self,
+        line: &LineLayout,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        inline_objects: &[InlineObject],
+        word_break: WordBreak,
+    ) -> Option<(LineLayout, SmallVec<[WrapBoundary; 1]>)> {
+        if text.contains('\t') {
+            return None;
+        }
+        let starts = line.row_starts(text, wrap_width, max_lines, inline_objects, word_break);
+        if starts.len() < 2 {
+            return None;
+        }
+
+        // The paragraph's direction, said again at each row: its own first letter may be the other's.
+        let mark = if text
+            .chars()
+            .find(|c| c.is_alphabetic())
+            .is_some_and(is_right_to_left)
+        {
+            "\u{200F}"
+        } else {
+            "\u{200E}"
+        };
+        let mut all = LineLayout {
+            font_size: line.font_size,
+            width: Pixels::ZERO,
+            ascent: line.ascent,
+            descent: line.descent,
+            runs: Vec::with_capacity(line.runs.len() + starts.len()),
+            len: line.len,
+        };
+        let mut boundaries = SmallVec::new();
+        for (row_ix, &start) in starts.iter().enumerate() {
+            let end = starts.get(row_ix + 1).copied().unwrap_or(text.len());
+            // The space a row ends with hangs past its edge, which is its left one in Arabic.
+            let row = match starts.get(row_ix + 1) {
+                Some(_) => text[start..end].trim_end_matches(' '),
+                None => &text[start..end],
+            };
+            // A word cut in two keeps its letters joined at the cut, as it was measured.
+            let before = if row_ix > 0 && is_joined_at(text, start) {
+                JOINER
+            } else {
+                ""
+            };
+            let after = if is_joined_at(text, start + row.len()) { JOINER } else { "" };
+            let row_text = format!("{mark}{before}{row}{after}");
+            let lead = mark.len() + before.len();
+            let shift = |index: usize| index + lead - start;
+            let mut row_runs: SmallVec<[FontRun; 4]> = SmallVec::new();
+            let mut run_start = 0;
+            for run in runs {
+                let run_end = run_start + run.len;
+                let len = run_end
+                    .min(start + row.len())
+                    .saturating_sub(run_start.max(start));
+                run_start = run_end;
+                if len > 0 {
+                    row_runs.push(FontRun { len, ..run.clone() });
+                }
+            }
+            row_runs.first_mut()?.len += lead;
+            row_runs.last_mut()?.len += after.len();
+            let row_objects: SmallVec<[InlineObject; 1]> = inline_objects
+                .iter()
+                .filter(|object| object.range.start >= start && object.range.end <= end)
+                .map(|object| InlineObject {
+                    range: shift(object.range.start)..shift(object.range.end),
+                    ..object.clone()
+                })
+                .collect();
+            let shaped = self.layout_line_with_inline_objects::<&str>(
+                &row_text,
+                font_size,
+                &row_runs,
+                &row_objects,
+            );
+            let first_run = all.runs.len();
+            for run in &shaped.runs {
+                let glyphs: Vec<_> = run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| (lead..lead + row.len()).contains(&glyph.index))
+                    .map(|glyph| ShapedGlyph {
+                        position: point(glyph.position.x + all.width, glyph.position.y),
+                        index: glyph.index - lead + start,
+                        ..glyph.clone()
+                    })
+                    .collect();
+                if !glyphs.is_empty() {
+                    all.runs.push(ShapedRun {
+                        font_id: run.font_id,
+                        glyphs,
+                        font_size: run.font_size,
+                    });
+                }
+            }
+            if all.runs.len() == first_run {
+                return None;
+            }
+            if row_ix > 0 {
+                boundaries.push(WrapBoundary {
+                    run_ix: first_run,
+                    glyph_ix: 0,
+                });
+            }
+            all.width += shaped.width;
+        }
+        Some((all, boundaries))
     }
 
     pub fn layout_line_with_inline_objects<Text>(
@@ -2008,6 +2354,7 @@ mod tests {
             }]),
             wrap_width: Some(px(100.)),
             inline_objects: Some(inline_objects),
+            rows_reordered: false,
         };
 
         let line_height = px(20.);

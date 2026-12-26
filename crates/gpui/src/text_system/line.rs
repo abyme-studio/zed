@@ -1357,6 +1357,7 @@ mod tests {
                         }]),
                         wrap_width: Some(px(16.)),
                         inline_objects: None,
+                        rows_reordered: false,
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),

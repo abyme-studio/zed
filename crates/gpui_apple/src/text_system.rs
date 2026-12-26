@@ -995,10 +995,127 @@ mod lenient_font_attributes {
 mod tests {
     use crate::AppleTextSystem;
     use gpui::{
-        FontFallbacks, FontFeatures, FontId, FontRun, FontStyle, GlyphId, PlatformTextSystem, font,
-        px,
+        FontFallbacks, FontFeatures, FontId, FontRun, FontStyle, GlyphId, PlatformTextSystem,
+        TextRun, TextSystem, WindowTextSystem, WrappedLine, font, point, px,
     };
     use std::sync::Arc;
+
+    const ROW: gpui::Pixels = px(20.);
+
+    fn wrapped(text: &str, width: gpui::Pixels) -> WrappedLine {
+        let fonts = WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(
+            AppleTextSystem::new(),
+        ))));
+        let run = TextRun {
+            len: text.len(),
+            font: font("Helvetica"),
+            ..Default::default()
+        };
+        fonts
+            .shape_text(text.to_string().into(), px(16.), &[run], Some(width), None)
+            .unwrap()
+            .remove(0)
+    }
+
+    /// Each row's text, and that no row is wider than `width`.
+    fn rows(text: &str, line: &WrappedLine, width: gpui::Pixels) -> Vec<String> {
+        line.wrapped_rows(ROW)
+            .iter()
+            .map(|row| {
+                let wide = row.unwrapped_x_range.end - row.unwrapped_x_range.start;
+                assert!(wide <= width + px(0.5), "{wide:?}");
+                text[row.byte_range.clone()].to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_right_to_left_text_wraps_in_its_own_order() {
+        let arabic = "هذا نص عربي طويل يكفي ليملأ أكثر من سطر واحد في هذا العمود الضيق";
+        let hebrew = "זה משפט ארוך בעברית שממלא יותר משורה אחת בעמודה הצרה הזאת";
+        let mixed = "هذا نص عربي with some English words و 1234 رقم ثم كلمات أخرى بعد ذلك";
+        let english = "An English line that quotes عبارة عربية طويلة نوعا ما here, then goes on";
+        for text in [arabic, hebrew, mixed, english] {
+            for width in [90., 140., 220., 330.] {
+                let width = px(width);
+                let line = wrapped(text, width);
+                let rows = rows(text, &line, width);
+                assert!(rows.len() > 1);
+                assert_eq!(rows.concat(), text);
+                // Cut between words only: each fits.
+                for row in &rows[..rows.len() - 1] {
+                    assert!(row.ends_with(' '), "{rows:?}");
+                }
+            }
+        }
+        // A word wider than its row is cut, and nothing is lost.
+        let line = wrapped("الاستقلالية", px(30.));
+        assert!(rows("الاستقلالية", &line, px(30.)).len() > 1);
+    }
+
+    #[test]
+    fn test_the_caret_and_a_click_in_a_wrapped_right_to_left_line() {
+        let text = "هذا نص عربي with English و 1234 ثم كلمات أخرى بعد ذلك في آخر السطر";
+        let width = px(150.);
+        let line = wrapped(text, width);
+        let rows = line.wrapped_rows(ROW);
+        assert!(rows.len() > 2);
+
+        // The first row begins at its right, and so does every row that begins with Arabic.
+        let wide = rows[0].unwrapped_x_range.end;
+        let first = line.position_for_index(0, ROW).unwrap();
+        assert!((first.x - wide).abs() < px(0.5) && first.y == px(0.));
+
+        // A click just inside a word's first letter, from the side it is read, puts the caret there.
+        for (index, _) in text.match_indices(' ') {
+            let start = index + 1;
+            let at = line.position_for_index(start, ROW).unwrap();
+            let row = (at.y / ROW) as usize;
+            assert!(rows[row].byte_range.contains(&start), "{start}");
+            let arabic = !text[start..].starts_with(|c: char| c.is_ascii());
+            let inside = point(at.x + px(if arabic { -1. } else { 1. }), at.y + px(5.));
+            assert_eq!(
+                line.closest_index_for_position(inside, ROW),
+                Ok(start),
+                "{:?}",
+                &text[start..]
+            );
+        }
+
+        // A selection over two rows is drawn by the glyphs that stand in each: a row's are its own
+        // text's, all of it but the space it ends with.
+        for row in &rows {
+            let mut own: Vec<usize> = line
+                .unwrapped_layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| row.unwrapped_x_range.contains(&glyph.position.x))
+                .map(|glyph| glyph.index)
+                .collect();
+            own.sort_unstable();
+            own.dedup();
+            let words = text[row.byte_range.clone()].trim_end();
+            assert_eq!(own.first(), Some(&row.byte_range.start));
+            assert!(own.iter().all(|index| row.byte_range.contains(index)));
+            let last = words.char_indices().next_back().unwrap().0 + row.byte_range.start;
+            assert!(own.last().is_some_and(|index| *index + 4 >= last), "{own:?}");
+        }
+
+        // Every click along a row stays in it.
+        for (nth, row) in rows.iter().enumerate() {
+            let wide = row.unwrapped_x_range.end - row.unwrapped_x_range.start;
+            for step in 0..20 {
+                let at = point(wide * (step as f32 / 20.), row.y + px(5.));
+                let (Ok(index) | Err(index)) = line.closest_index_for_position(at, ROW);
+                assert!(
+                    index >= row.byte_range.start && index <= row.byte_range.end,
+                    "row {nth}: {index} is not in {:?}",
+                    row.byte_range
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_a_run_is_shaped_at_its_own_size() {
