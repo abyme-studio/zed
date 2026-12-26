@@ -22,6 +22,7 @@ pub struct Anchored {
     placement: Placement,
     position_mode: AnchoredPositionMode,
     offset: Option<Point<Pixels>>,
+    limits: Option<Bounds<Pixels>>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +45,7 @@ pub fn anchored() -> Anchored {
         placement: Placement::InPlace,
         position_mode: AnchoredPositionMode::Window,
         offset: None,
+        limits: None,
     }
 }
 
@@ -78,6 +80,13 @@ impl Anchored {
     /// Useful when you want to anchor to an element but offset from it, such as in PopoverMenu.
     pub fn offset(mut self, offset: Point<Pixels>) -> Self {
         self.offset = Some(offset);
+        self
+    }
+
+    /// Keeps the element inside `limits`, in window coordinates, rather than inside the whole
+    /// window: what a phone's bars and keyboard leave of it, for one.
+    pub fn within(mut self, limits: Bounds<Pixels>) -> Self {
+        self.limits = Some(limits);
         self
     }
 
@@ -178,10 +187,10 @@ impl Element for Anchored {
             self.offset,
         );
 
-        let limits = Bounds {
+        let limits = self.limits.unwrap_or(Bounds {
             origin: Point::default(),
             size: window.viewport_size(),
-        };
+        });
 
         if let Placement::Attached { target, mut corner } = self.placement {
             // Compare against the window edges, not the snap margin, so an element that
@@ -507,6 +516,39 @@ mod tests {
                 .with_priority(1),
             )
         }
+    }
+
+    /// A menu under a button that a phone's keyboard leaves no room below opens above it.
+    #[gpui::test]
+    fn test_anchored_stays_within_its_limits(cx: &mut TestAppContext) {
+        struct Within;
+        impl Render for Within {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = Bounds::new(point(px(790.), px(250.)), size(px(100.), px(20.)));
+                let clear = Bounds::new(point(px(0.), px(50.)), size(px(800.), px(250.)));
+                let menu = div()
+                    .debug_selector(|| "MENU".into())
+                    .size(px(100.))
+                    .flex_none();
+                div().size_full().child(deferred(
+                    super::anchored()
+                        .attach(button, Anchor::BottomLeft)
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .within(clear)
+                        .child(menu),
+                ))
+            }
+        }
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| Within);
+        cx.run_until_parked();
+        let menu = window
+            .update(cx, |_, window, _| {
+                window.rendered_frame.debug_bounds.get("MENU").copied()
+            })
+            .unwrap()
+            .expect("MENU debug bounds not found");
+        assert_eq!(menu.origin, point(px(692.), px(150.)));
     }
 
     #[gpui::test]
