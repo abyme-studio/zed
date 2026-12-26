@@ -1107,6 +1107,7 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    a11y_node_index: usize,
 }
 
 #[derive(Clone, Default)]
@@ -4813,6 +4814,7 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            a11y_node_index: self.a11y.node_index(),
         }
     }
 
@@ -4851,7 +4853,8 @@ impl Window {
         self.reuse_prepaint_at(range, None);
     }
 
-    /// [`Window::reuse_prepaint`], its hitboxes moved as `moved` says, when it is some.
+    /// [`Window::reuse_prepaint`], its hitboxes and accessibility nodes moved as `moved` says, when
+    /// it is some.
     pub(crate) fn reuse_prepaint_at(
         &mut self,
         range: Range<PrepaintStateIndex>,
@@ -4894,6 +4897,13 @@ impl Window {
         if reused_subtree.contains_focus() {
             self.next_frame.focus = self.focus;
         }
+
+        self.a11y.reuse(
+            range.start.a11y_node_index..range.end.a11y_node_index,
+            moved.map_or(Point::default(), |moved| moved.delta),
+            self.scale_factor(),
+            self.focus,
+        );
 
         self.next_frame.deferred_draws.extend(
             self.rendered_frame.deferred_draws
@@ -12091,6 +12101,159 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    /// A view reused from the last frame is still in the accessibility tree:
+    /// where it was, or moved, with its focus and what it does.
+    #[gpui::test]
+    fn cached_view_stays_in_the_accessibility_tree(cx: &mut TestAppContext) {
+        struct Row {
+            name: &'static str,
+            renders: usize,
+            pressed: usize,
+            focus: FocusHandle,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let this = cx.weak_entity();
+                div()
+                    .id("row")
+                    .role(accesskit::Role::ListItem)
+                    .aria_label(self.name)
+                    .size_full()
+                    .child(
+                        div()
+                            .id("button")
+                            .role(accesskit::Role::Button)
+                            .track_focus(&self.focus)
+                            .on_a11y_action(accesskit::Action::Expand, move |_, _, cx| {
+                                this.update(cx, |row, _| row.pressed += 1).ok();
+                            })
+                            .size(px(10.)),
+                    )
+            }
+        }
+
+        struct Root {
+            top: Pixels,
+            rows: [crate::Entity<Row>; 2],
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("list")
+                    .role(accesskit::Role::List)
+                    .size_full()
+                    .pt(self.top)
+                    .children(self.rows.iter().map(|row| {
+                        row.clone()
+                            .cached(crate::StyleRefinement::default().w(px(100.)).h(px(20.)))
+                    }))
+            }
+        }
+
+        let row = |name, cx: &mut TestAppContext| {
+            cx.new(|cx| Row {
+                name,
+                renders: 0,
+                pressed: 0,
+                focus: cx.focus_handle(),
+            })
+        };
+        let rows = [row("one", cx), row("two", cx)];
+        let window = cx.add_window(|_, _| Root {
+            top: px(0.),
+            rows: rows.clone(),
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.a11y.activate();
+                let focus = rows[1].read(cx).focus.clone();
+                window.focus(&focus, cx);
+                window.refresh();
+            })
+            .expect("listen to the window");
+        cx.run_until_parked();
+
+        type Seen = Vec<(accesskit::NodeId, accesskit::Node)>;
+        let seen = |cx: &mut TestAppContext| -> (Seen, Option<accesskit::NodeId>) {
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| window.a11y.reported())
+                .expect("read the tree")
+        };
+        let sorted = |mut nodes: Seen| {
+            nodes.sort_by_key(|(id, _)| id.0);
+            nodes
+        };
+        let renders = |cx: &TestAppContext| {
+            cx.read(|cx| (rows[0].read(cx).renders, rows[1].read(cx).renders))
+        };
+
+        let (first, focus) = seen(cx);
+        // The window, the list, and each row with its button.
+        assert_eq!(first.len(), 6);
+        assert!(focus.is_some());
+        let before = renders(cx);
+
+        // One row is drawn again and the other is reused, its nodes under the
+        // list and in their order: the second twice over, then the first.
+        for (drawn, expected) in [(0, (1, 0)), (0, (2, 0)), (1, (2, 1))] {
+            rows[drawn].update(cx, |_, cx| cx.notify());
+            let (nodes, now) = seen(cx);
+            assert_eq!(
+                renders(cx),
+                (before.0 + expected.0, before.1 + expected.1)
+            );
+            assert_eq!(sorted(nodes), sorted(first.clone()));
+            assert_eq!(now, focus);
+        }
+
+        // Moved, the second is reused where it lands. The first is under the
+        // mouse, so it is drawn again.
+        let before = renders(cx);
+        window
+            .update(cx, |root, _, cx| {
+                root.top = px(30.);
+                cx.notify();
+            })
+            .expect("move the rows");
+        let (nodes, now) = seen(cx);
+        assert_eq!(renders(cx), (before.0 + 1, before.1));
+        assert_eq!(now, focus);
+        let scale = window
+            .update(cx, |_, window, _| window.scale_factor() as f64)
+            .expect("read the scale");
+        let of = |nodes: &Seen, id| nodes.iter().find(|(n, _)| *n == id).unwrap().1.clone();
+        for (id, was) in &first {
+            let is = of(&nodes, *id);
+            assert_eq!(is.children(), was.children());
+            if matches!(was.role(), accesskit::Role::ListItem | accesskit::Role::Button) {
+                assert_eq!(
+                    is.bounds().unwrap().y0,
+                    was.bounds().unwrap().y0 + 30. * scale
+                );
+            }
+        }
+
+        // A reused node still does what it offers.
+        window
+            .update(cx, |_, window, cx| {
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: focus.unwrap(),
+                        data: None,
+                    },
+                    cx,
+                );
+            })
+            .expect("act on the second row's button");
+        assert_eq!(cx.read(|cx| rows[1].read(cx).pressed), 1);
     }
 
     #[gpui::test]
