@@ -36,7 +36,7 @@ impl TypedEdit {
                     suffix_length <= old.len()
                         && old[old.len() - suffix_length..] == new[new.len() - suffix_length..]
                 });
-        let suffix_length = anchored_suffix_length
+        let mut suffix_length = anchored_suffix_length
             .unwrap_or_else(|| {
                 old.iter()
                     .rev()
@@ -45,7 +45,11 @@ impl TypedEdit {
                     .count()
             })
             .min(old.len() - selection_end);
-        let prefix_length = old
+        // Neither ends between the halves of a character: 😀 and 😁 begin with the same one.
+        if suffix_length > 0 && (0xDC00..0xE000).contains(&old[old.len() - suffix_length]) {
+            suffix_length -= 1;
+        }
+        let mut prefix_length = old
             .iter()
             .zip(&new)
             .take_while(|(old_unit, new_unit)| old_unit == new_unit)
@@ -53,6 +57,9 @@ impl TypedEdit {
             .min(selection_start)
             .min(old.len() - suffix_length)
             .min(new.len() - suffix_length);
+        if prefix_length > 0 && (0xD800..0xDC00).contains(&old[prefix_length - 1]) {
+            prefix_length -= 1;
+        }
 
         Self {
             removed_before_selection: selection_start - prefix_length,
@@ -114,6 +121,20 @@ mod tests {
                 inserted_text: "pactor ".into()
             }
         );
+    }
+
+    #[test]
+    fn an_emoji_put_in_place_of_another_is_whole() {
+        // Of two that share their first half, and of two that share their second.
+        for (old, new) in [
+            ("a\u{1F600}b", "a\u{1F601}b"),
+            ("a\u{1F600}b", "a\u{1FA00}b"),
+        ] {
+            // The caret after it, before it, and not said.
+            for (selection, caret) in [(3, Some(3)), (3, None), (1, None)] {
+                assert_eq!(applied(old, new, (selection, selection), caret), new);
+            }
+        }
     }
 
     #[test]
