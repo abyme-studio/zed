@@ -9,11 +9,11 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSCopying, NSDictionary,
-    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSString,
+    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSString, NSUndoManager,
 };
 use objc2_ui_kit::*;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ops::Range,
     rc::Rc,
 };
@@ -124,7 +124,48 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    undo_manager: OnceCell<Retained<UndoManager>>,
+    /// The field's text changed since it took the focus: there may be something to undo.
+    changed: Cell<bool>,
+    /// The last change was an undo.
+    undone: Cell<bool>,
 }
+
+define_class!(
+    // GPUI's input keeps its own history. UIKit asks a responder's undo manager for the shake, the
+    // three-finger swipe and a hardware keyboard's ⌘Z, and each becomes that key for GPUI.
+    #[unsafe(super = NSUndoManager)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GPUIUndoManager"]
+    #[ivars = Weak<TextInputView>]
+    struct UndoManager;
+
+    unsafe impl NSObjectProtocol for UndoManager {}
+
+    impl UndoManager {
+        #[unsafe(method(canUndo))]
+        fn can_undo(&self) -> bool {
+            self.ivars().load().is_some_and(|view| view.ivars().changed.get())
+        }
+        #[unsafe(method(canRedo))]
+        fn can_redo(&self) -> bool {
+            self.ivars().load().is_some_and(|view| view.ivars().undone.get())
+        }
+        #[unsafe(method(undo))]
+        fn undo(&self) {
+            if let Some(view) = self.ivars().load() {
+                view.ivars().undone.set(true);
+                view.press_key("z", Modifiers::command());
+            }
+        }
+        #[unsafe(method(redo))]
+        fn redo(&self) {
+            if let Some(view) = self.ivars().load() {
+                view.press_key("z", Modifiers::command_shift());
+            }
+        }
+    }
+);
 
 define_class!(
     #[unsafe(super = UIView)]
@@ -179,6 +220,15 @@ define_class!(
         #[unsafe(method(selectAll:))]
         fn select_all_action(&self, _sender: Option<&AnyObject>) { self.press_key("a", Modifiers::command()); }
 
+        #[unsafe(method_id(undoManager))]
+        fn undo_manager(&self) -> Option<Retained<NSUndoManager>> {
+            let manager = self.ivars().undo_manager.get_or_init(|| {
+                let manager = UndoManager::alloc(self.mtm()).set_ivars(Weak::new(self));
+                unsafe { msg_send![super(manager), init] }
+            });
+            Some(Retained::into_super(manager.clone()))
+        }
+
         #[unsafe(method(reconcileTextInput))]
         fn reconcile_text_input(&self) {
             self.ivars().update_pending.set(false);
@@ -224,11 +274,11 @@ define_class!(
         }
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
-            self.edit(|handler| handler.replace_text_in_range(None, &text.to_string()));
+            self.typed(|handler| handler.replace_text_in_range(None, &text.to_string()));
         }
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
-            self.edit(|handler| {
+            self.typed(|handler| {
                 let Some(selection) = handler.selected_text_range(false) else { return; };
                 let mut range = selection.range;
                 if range.is_empty() {
@@ -289,7 +339,7 @@ define_class!(
         #[unsafe(method(replaceRange:withText:))]
         fn replace_range(&self, range: &UITextRange, text: &NSString) {
             if let Some(range) = self.validated_range(range) {
-                self.edit(|handler| {
+                self.typed(|handler| {
                     if allowed_range(handler, &range) {
                         handler.replace_text_in_range(Some(range), &text.to_string());
                     }
@@ -330,7 +380,7 @@ define_class!(
         fn set_marked_text(&self, text: Option<&NSString>, selection: NSRange) {
             let text = text.map(|text| text.to_string()).unwrap_or_default();
             let selection = checked_range(selection.location, selection.length, text.encode_utf16().count());
-            self.edit(|handler| handler.replace_and_mark_text_in_range(None, &text, selection));
+            self.typed(|handler| handler.replace_and_mark_text_in_range(None, &text, selection));
         }
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) { self.edit(PlatformInputHandler::unmark_text); }
@@ -514,6 +564,9 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            undo_manager: OnceCell::new(),
+            changed: Cell::new(false),
+            undone: Cell::new(false),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -546,6 +599,8 @@ impl TextInputView {
         // Retaining the token in native objects prevents identity reuse, even
         // after returning to a field or destroying and recreating a responder.
         *self.ivars().session.borrow_mut() = Rc::new(());
+        self.ivars().changed.set(false);
+        self.ivars().undone.set(false);
     }
 
     fn with_handler<R>(&self, callback: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
@@ -559,6 +614,13 @@ impl TextInputView {
         self.ivars()
             .window
             .with_window(|window| window.press_key(key, modifiers));
+    }
+
+    /// An edit of the text by the keyboard, which can be undone and leaves nothing to redo.
+    fn typed(&self, callback: impl FnOnce(&mut PlatformInputHandler)) {
+        self.ivars().changed.set(true);
+        self.ivars().undone.set(false);
+        self.edit(callback);
     }
 
     fn edit(&self, callback: impl FnOnce(&mut PlatformInputHandler)) {
@@ -665,6 +727,7 @@ impl TextInputView {
                 }
                 self.ivars().selection_changed.set(true);
                 if matches!(change, TextInputStateChange::ContentChanged) {
+                    self.ivars().changed.set(true);
                     self.ivars().content_changed.set(true);
                 }
                 self.refresh_keyboard();
@@ -967,6 +1030,17 @@ pub(super) mod tests {
                 .is_some()
         );
         view.tokenizer();
+        let undo = view.undoManager().expect("an undo manager of its own");
+        view.invalidate_session();
+        assert!(!undo.canUndo() && !undo.canRedo());
+        view.insertText(&text);
+        assert!(undo.canUndo() && !undo.canRedo());
+        undo.undo();
+        assert!(undo.canRedo());
+        view.deleteBackward();
+        assert!(undo.canUndo() && !undo.canRedo());
+        view.invalidate_session();
+        assert!(!undo.canUndo() && !undo.canRedo());
         let delegate = InputDelegate::alloc(main_thread).set_ivars(RefCell::default());
         let delegate: Retained<InputDelegate> = unsafe { msg_send![super(delegate), init] };
         view.setInputDelegate(Some(ProtocolObject::from_ref(&*delegate)));
