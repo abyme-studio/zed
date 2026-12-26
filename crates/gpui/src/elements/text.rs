@@ -908,7 +908,8 @@ impl TextLayout {
 
                 // Only use cached layout if:
                 // 1. We have a cached size
-                // 2. wrap_width matches, or there is none and the cached layout is not wrapped
+                // 2. wrap_width matches, or there is none and the cached layout is not wrapped, nor could
+                //    be cut to fewer lines or hold an object made narrower, which leave no wrap either
                 // 3. truncate_width is None (if truncate_width is Some, we need to re-layout
                 //    because the previous layout may have been computed without truncation)
                 // 4. the cached layout was not truncated (a truncated layout answers an
@@ -918,6 +919,10 @@ impl TextLayout {
                     && let Some(size) = text_layout.size
                     && (wrap_width == text_layout.wrap_width
                         || wrap_width.is_none()
+                            && text_style.line_clamp.is_none()
+                            && inline_object_fits
+                                .iter()
+                                .all(|fit| *fit == InlineObjectFit::Overflow)
                             && text_layout
                                 .lines
                                 .iter()
@@ -1746,6 +1751,65 @@ mod tests {
             })
             .unwrap();
         assert_eq!(time.size.height, one, "{time:?}");
+    }
+
+    /// As `Beside`, with what stands after the title: 0 words, 1 the same in one line at most, else an object alone.
+    struct BesideKind(u8);
+
+    impl crate::Render for BesideKind {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, Styled as _, div};
+            let its = div().debug_selector(|| "ITS".into()).flex_none();
+            let its = match self.0 {
+                0 => its.child("some more words"),
+                1 => its.line_clamp(1).child("some more words"),
+                kind => its.child(
+                    StyledText::new("\u{fffc}")
+                        .with_inline_objects(vec![InlineObject {
+                            range: 0..3,
+                            width: px(90.),
+                            ascent: px(12.),
+                            descent: px(4.),
+                        }])
+                        .with_inline_object_fits([if kind == 2 {
+                            InlineObjectFit::Narrow
+                        } else {
+                            InlineObjectFit::Scale
+                        }]),
+                ),
+            };
+            div().w(px(600.)).flex().flex_row().child(
+                div().flex_1().flex().flex_col().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .child(div().flex_1().min_w_0().child("a title"))
+                        .child(its),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_clamped_text_or_an_object_alone_is_wide_again_where_there_is_room(
+        cx: &mut crate::TestAppContext,
+    ) {
+        let mut width = |kind| {
+            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| BesideKind(kind));
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds["ITS"].size.width
+                })
+                .unwrap()
+        };
+        assert_eq!(width(1), width(0));
+        assert_eq!(width(2), px(90.));
+        assert_eq!(width(3), px(90.));
     }
 
     struct Bare;
