@@ -258,8 +258,10 @@ impl SvgRenderer {
             ),
         };
         let pixmap = rasterize_tree(&svg.0, size)?;
-        let mut buffer =
-            image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut pixels = pixmap.take();
+        color_clear_edges(&mut pixels, width as usize);
+        let mut buffer = image::ImageBuffer::from_raw(width, height, pixels).unwrap();
 
         for pixel in buffer.chunks_exact_mut(4) {
             swap_rgba_pa_to_bgra(pixel);
@@ -316,6 +318,36 @@ impl SvgRenderer {
     fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
         let tree = usvg::Tree::from_data(bytes, &self.usvg_options)?;
         rasterize_tree(&tree, size)
+    }
+}
+
+/// Gives each clear pixel beside a drawn one that one's color, in premultiplied RGBA as yet:
+/// an image is sampled with straight alpha, and a clear pixel's black would darken the edge.
+fn color_clear_edges(pixels: &mut [u8], width: usize) {
+    let height = pixels.len() / 4 / width.max(1);
+    let mut colored = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if pixels[(y * width + x) * 4 + 3] != 0 {
+                continue;
+            }
+            let mut sum = [0u32; 4];
+            for ny in y.saturating_sub(1)..(y + 2).min(height) {
+                for nx in x.saturating_sub(1)..(x + 2).min(width) {
+                    let at = (ny * width + nx) * 4;
+                    for (sum, value) in sum.iter_mut().zip(&pixels[at..at + 4]) {
+                        *sum += u32::from(*value);
+                    }
+                }
+            }
+            if sum[3] > 0 {
+                let color = [sum[0], sum[1], sum[2]].map(|c| (c * 255 / sum[3]).min(255) as u8);
+                colored.push(((y * width + x) * 4, color));
+            }
+        }
+    }
+    for (at, color) in colored {
+        pixels[at..at + 3].copy_from_slice(&color);
     }
 }
 
@@ -547,6 +579,14 @@ mod tests {
     const IBM_PLEX_REGULAR: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+
+    #[test]
+    fn a_clear_pixel_beside_a_drawn_one_takes_its_color() {
+        // Half-drawn red, premultiplied, then two clear pixels.
+        let mut pixels = [128, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        color_clear_edges(&mut pixels, 3);
+        assert_eq!(pixels, [128, 0, 0, 128, 255, 0, 0, 0, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn renders_parsed_svg_at_requested_size() -> Result<()> {
