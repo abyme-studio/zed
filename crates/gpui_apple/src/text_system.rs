@@ -815,7 +815,8 @@ impl AppleTextSystemState {
                 ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
-                    position: point(position.x as f32, position.y as f32).map(px),
+                    // CoreText counts y upwards from the baseline.
+                    position: point(position.x as f32, -position.y as f32).map(px),
                     index: ix_converter.utf8_ix,
                     is_emoji: self.is_emoji(font_id),
                     is_replaced: false,
@@ -1243,6 +1244,25 @@ mod tests {
             fonts.0.read().postscript_names_by_font_id.get(&drawn.font_id).unwrap(),
             "Lilex-Regular"
         );
+    }
+
+    #[test]
+    fn test_a_mark_stands_on_the_side_it_is_written() {
+        let fonts = AppleTextSystem::new();
+        let helvetica = fonts.font_id(&font("Helvetica")).unwrap();
+        let mark = |text: &str| {
+            let run = FontRun {
+                font_id: helvetica,
+                len: text.len(),
+                letter_spacing: None,
+                font_size: None,
+            };
+            let layout = fonts.layout_line(text, px(100.), &[run]);
+            layout.runs.last().unwrap().glyphs.last().unwrap().position.y
+        };
+        // A window's y grows downwards.
+        assert!(mark("x\u{301}\u{302}") < px(-10.), "a second accent stands above the first");
+        assert!(mark("g\u{323}") > px(10.), "a dot stands below the g's tail");
     }
 
     #[test]
