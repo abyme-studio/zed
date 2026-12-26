@@ -395,7 +395,7 @@ impl AppleTextSystemState {
         for font in family.fonts() {
             let mut font = font.load()?;
 
-            apply_features_and_fallbacks(&mut font, features, fallbacks)?;
+            apply_features_and_fallbacks(&mut font, features, fallbacks, &self.memory_source)?;
             // This block contains a precautionary fix to guard against loading fonts
             // that might cause panics due to `.unwrap()`s up the chain.
             {
@@ -1209,6 +1209,40 @@ mod tests {
         );
         assert_eq!(layout.len, 6);
         assert!(!layout.runs.is_empty());
+    }
+
+    #[test]
+    fn test_an_added_font_draws_as_a_fallback() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![std::borrow::Cow::Borrowed(
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf").as_slice(),
+            )])
+            .unwrap();
+        // Lilex has Powerline's branch, which no font of macOS has as a branch.
+        let branch = '\u{E0A0}';
+        let lilex = fonts.font_id(&font("Lilex")).unwrap();
+        let glyph = fonts.glyph_for_char(lilex, branch).unwrap();
+
+        let mut menlo = font("Menlo");
+        menlo.fallbacks = Some(FontFallbacks(Arc::new(vec!["Lilex".into()])));
+        let menlo = fonts.font_id(&menlo).unwrap();
+        let layout = fonts.layout_line(
+            "a\u{E0A0}",
+            px(16.),
+            &[FontRun {
+                font_id: menlo,
+                len: 1 + branch.len_utf8(),
+                letter_spacing: None,
+                font_size: None,
+            }],
+        );
+        let drawn = layout.runs.last().unwrap();
+        assert_eq!(drawn.glyphs.last().unwrap().id, glyph);
+        assert_eq!(
+            fonts.0.read().postscript_names_by_font_id.get(&drawn.font_id).unwrap(),
+            "Lilex-Regular"
+        );
     }
 
     #[test]

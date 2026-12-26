@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use core_foundation::{
     array::{
         CFArray, CFArrayAppendValue, CFArrayCreateMutable, CFMutableArrayRef, kCFTypeArrayCallBacks,
@@ -22,7 +24,7 @@ use core_text::{
     },
 };
 use crate::text_system::lenient_traits;
-use font_kit::font::Font as FontKitFont;
+use font_kit::{font::Font as FontKitFont, properties::Style, sources::mem::MemSource};
 use gpui::{FontFallbacks, FontFeatures};
 use objc2_core_text::{kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue};
 
@@ -30,6 +32,7 @@ pub fn apply_features_and_fallbacks(
     font: &mut FontKitFont,
     features: &FontFeatures,
     fallbacks: Option<&FontFallbacks>,
+    added_fonts: &MemSource,
 ) -> anyhow::Result<()> {
     unsafe {
         let mut keys = vec![kCTFontFeatureSettingsAttribute];
@@ -38,7 +41,7 @@ pub fn apply_features_and_fallbacks(
             && !fallbacks.fallback_list().is_empty()
         {
             keys.push(kCTFontCascadeListAttribute);
-            values.push(generate_fallback_array(fallbacks, font));
+            values.push(generate_fallback_array(fallbacks, font, added_fonts));
         }
         let attrs = CFDictionaryCreate(
             kCFAllocatorDefault,
@@ -103,13 +106,45 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
     }
 }
 
-fn generate_fallback_array(fallbacks: &FontFallbacks, font: &mut FontKitFont) -> CFMutableArrayRef {
+/// The face of `family` nearest to `font`'s style and weight, among the fonts the app added.
+fn added_face(added_fonts: &MemSource, family: &str, font: &FontKitFont) -> Option<FontKitFont> {
+    // Not font-kit's `properties()`, which panics on the traits iOS stores as booleans.
+    let properties =
+        |font: &FontKitFont| unsafe { lenient_traits::properties(&font.native_font()) }.unwrap_or_default();
+    let wanted = properties(font);
+    let distance = |face: &FontKitFont| {
+        let properties = properties(face);
+        let style = (properties.style == Style::Normal) != (wanted.style == Style::Normal);
+        (style, (properties.weight.0 - wanted.weight.0).abs())
+    };
+    added_fonts
+        .select_family_by_name(family)
+        .ok()?
+        .fonts()
+        .iter()
+        .filter_map(|handle| handle.load().ok())
+        .min_by(|a, b| distance(a).partial_cmp(&distance(b)).unwrap_or(Ordering::Equal))
+}
+
+fn generate_fallback_array(
+    fallbacks: &FontFallbacks,
+    font: &mut FontKitFont,
+    added_fonts: &MemSource,
+) -> CFMutableArrayRef {
     unsafe {
         let symbolic_traits = font.native_font().symbolic_traits();
         let weight = lenient_traits::normalized_weight(&font.native_font());
 
         let fallback_array = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         for user_fallback in fallbacks.fallback_list() {
+            // CoreText knows no added font by name: a descriptor naming its family matches nothing
+            // and is skipped, so the font's own descriptor goes in the list.
+            if let Some(face) = added_face(added_fonts, user_fallback, font) {
+                let descriptor = face.native_font().copy_descriptor();
+                CFArrayAppendValue(fallback_array, descriptor.as_concrete_TypeRef() as _);
+                continue;
+            }
+
             let name = CFString::from(user_fallback.as_str());
 
             let traits_keys = [kCTFontWeightTrait, kCTFontSlantTrait];
