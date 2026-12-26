@@ -1149,15 +1149,15 @@ impl TextLayout {
         for line in &element_state.lines[..target_line_ix] {
             line_origin.y += line.size(line_height).height;
         }
-        element_state.lines[target_line_ix]
-            .layout
-            .inline_object_placement(
-                object_ix_in_line,
-                line_origin,
-                line_height,
-                element_state.text_align,
-                Some(bounds.size.width),
-            )
+        let line = &element_state.lines[target_line_ix];
+        line.layout.inline_object_placement(
+            object_ix_in_line,
+            &line.text,
+            line_origin,
+            line_height,
+            element_state.text_align,
+            Some(bounds.size.width),
+        )
     }
 
     /// The bounds of this layout.

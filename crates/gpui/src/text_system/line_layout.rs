@@ -104,6 +104,21 @@ pub struct InlineObjectPlacement {
 }
 
 impl LineLayout {
+    /// The x at which the row wrapped at `boundary` ends, for aligning it: the spaces it is
+    /// wrapped after hang past its end, as CSS's do. `text` is this line's.
+    pub fn row_end_x(&self, boundary: &WrapBoundary, text: &str) -> Pixels {
+        let glyphs = &self.runs[boundary.run_ix].glyphs[..boundary.glyph_ix];
+        let mut end = self.runs[boundary.run_ix].glyphs[boundary.glyph_ix].position.x;
+        let before = self.runs[..boundary.run_ix].iter().map(|run| &run.glyphs[..]);
+        for glyph in before.chain([glyphs]).rev().flat_map(|glyphs| glyphs.iter().rev()) {
+            if text.as_bytes().get(glyph.index) != Some(&b' ') {
+                break;
+            }
+            end = glyph.position.x;
+        }
+        end
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
@@ -572,6 +587,7 @@ impl WrappedLineLayout {
     pub fn inline_object_placement(
         &self,
         object_index: usize,
+        text: &str,
         origin: Point<Pixels>,
         line_height: Pixels,
         align: TextAlign,
@@ -579,11 +595,15 @@ impl WrappedLineLayout {
     ) -> Option<InlineObjectPlacement> {
         let object = self.inline_objects().get(object_index)?;
         let rows = self.wrapped_rows(line_height);
-        let row = rows.iter().find(|row| {
+        let (row_ix, row) = rows.iter().enumerate().find(|(_, row)| {
             object.range.start >= row.byte_range.start && object.range.start < row.byte_range.end
         })?;
 
-        let row_width = row.unwrapped_x_range.end - row.unwrapped_x_range.start;
+        let row_end_x = match self.wrap_boundaries.get(row_ix) {
+            Some(boundary) => self.unwrapped_layout.row_end_x(boundary, text),
+            None => row.unwrapped_x_range.end,
+        };
+        let row_width = (row_end_x - row.unwrapped_x_range.start).max(px(0.));
         let effective_align_width = align_width
             .or(self.wrap_width)
             .unwrap_or(self.unwrapped_layout.width);
@@ -1688,6 +1708,24 @@ mod tests {
     }
 
     #[test]
+    fn test_a_row_ends_at_its_last_word() {
+        // The two spaces are one in each run; the row wraps before the "c".
+        let mut layout = make_layout((0..4).map(|i| glyph_at(i as f32 * 10., i)).collect());
+        layout.runs[0].glyphs.truncate(3);
+        let mut second = layout.runs[0].clone();
+        second.glyphs = vec![glyph_at(30., 3), glyph_at(40., 4)];
+        layout.runs.push(second);
+        layout.width = px(50.);
+        let boundary = WrapBoundary {
+            run_ix: 1,
+            glyph_ix: 1,
+        };
+        assert_eq!(layout.row_end_x(&boundary, "ab  c"), px(20.));
+        // Broken within a word, it ends where the next row begins.
+        assert_eq!(layout.row_end_x(&boundary, "abcde"), px(40.));
+    }
+
+    #[test]
     fn test_a_space_past_the_edge_hangs() {
         let text = "ab cd ef";
         let mut layout = make_layout((0..8).map(|i| glyph_at(i as f32 * 10., i)).collect());
@@ -2023,6 +2061,7 @@ mod tests {
         assert_eq!(
             wrapped.inline_object_placement(
                 0,
+                "ab c\u{fffc}d",
                 origin,
                 line_height,
                 crate::TextAlign::Left,
@@ -2039,6 +2078,7 @@ mod tests {
         assert_eq!(
             wrapped.inline_object_placement(
                 0,
+                "ab c\u{fffc}d",
                 origin,
                 line_height,
                 crate::TextAlign::Center,
@@ -2055,6 +2095,7 @@ mod tests {
         assert_eq!(
             wrapped.inline_object_placement(
                 0,
+                "ab c\u{fffc}d",
                 origin,
                 line_height,
                 crate::TextAlign::Right,
