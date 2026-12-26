@@ -1581,11 +1581,21 @@ struct PolychromeSprite {
 }
 
 
+// Where the middles of the tile's outermost texels are: sampled past them, an enlarged image would
+// blend in what lies beside it in the atlas.
+fn to_tile_edges(tile: AtlasTile) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let origin = vec2<f32>(tile.bounds.origin);
+    let end = origin + vec2<f32>(tile.bounds.size);
+    return vec4<f32>((origin + 0.5) / size, (end - 0.5) / size);
+}
+
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
+    @location(3) @interpolate(flat) tile_edges: vec4<f32>,
 }
 
 @vertex
@@ -1601,12 +1611,13 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
         && !has_rounded_mask(sprite.content_mask) && is_untransformed(sprite.content_mask);
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
+    out.tile_edges = to_tile_edges(sprite.tile);
     return out;
 }
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    var color = textureSample(t_sprite, s_sprite, clamp(input.tile_position, input.tile_edges.xy, input.tile_edges.zw));
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }

@@ -1389,11 +1389,22 @@ struct PolychromeSprite {
     Corners corner_radii;
 };
 
+// Where the middles of the tile's outermost texels are: sampled past them, an enlarged image would
+// blend in what lies beside it in the atlas.
+float4 to_tile_edges(AtlasTile tile) {
+    float2 size;
+    t_sprite.GetDimensions(size.x, size.y);
+    float2 origin = float2(tile.bounds.origin);
+    float2 end = origin + float2(tile.bounds.size);
+    return float4((origin + 0.5) / size, (end - 0.5) / size);
+}
+
 struct PolychromeSpriteFragmentInput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    nointerpolation float4 tile_edges: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1413,11 +1424,12 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
         && is_untransformed(sprite.content_mask);
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
+    output.tile_edges = to_tile_edges(sprite.tile);
     return output;
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    float4 color = t_sprite.Sample(s_sprite, clamp(input.tile_position, input.tile_edges.xy, input.tile_edges.zw));
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

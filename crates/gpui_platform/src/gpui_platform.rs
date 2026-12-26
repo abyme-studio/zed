@@ -468,6 +468,29 @@ mod effect_tests {
     }
 
     #[test]
+    fn an_enlarged_image_keeps_its_color_to_its_edges() {
+        for (name, renderer) in RENDERERS {
+            let (image, scale) = draw(renderer, || {
+                // 4 by 4 of one color each, in the BGRA order images are kept in: side by side in the atlas.
+                let of = |bgra| {
+                    let pixels = image::RgbaImage::from_fn(4, 4, |_, _| image::Rgba(bgra));
+                    img(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+                };
+                let (green, red) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+                div()
+                    .size_full()
+                    .child(of(green).absolute().left_0().top_0().size(px(4.)))
+                    .child(of(red).absolute().left(px(8.)).top(px(8.)).size(px(48.)))
+                    .child(of(green).absolute().left(px(60.)).top_0().size(px(4.)))
+                    .into_any_element()
+            });
+            for (x, y) in [(8.5, 32.), (55.5, 32.), (32., 8.5), (32., 55.5), (32., 32.)] {
+                assert_near(name, rgb_at(&image, scale, x, y), [255, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
     fn an_image_takes_its_ancestors_filters() {
         for (name, renderer) in RENDERERS {
             let (image, scale) = draw(renderer, || {

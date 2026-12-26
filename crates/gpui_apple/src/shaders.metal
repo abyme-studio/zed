@@ -776,9 +776,19 @@ fragment float4 monochrome_sprite_fragment(
   return color;
 }
 
+// Where the middles of the tile's outermost texels are: sampled past them, an enlarged image would
+// blend in what lies beside it in the atlas.
+float4 to_tile_edges(AtlasTile tile, constant Size_DevicePixels *atlas_size) {
+  float2 size = float2((float)atlas_size->width, (float)atlas_size->height);
+  float2 origin = float2(tile.bounds.origin.x, tile.bounds.origin.y);
+  float2 end = origin + float2(tile.bounds.size.width, tile.bounds.size.height);
+  return float4((origin + 0.5) / size, (end - 0.5) / size);
+}
+
 struct PolychromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;
+  float4 tile_edges [[flat]];
   uint sprite_id [[flat]];
   float opacity [[flat]];
 };
@@ -804,6 +814,7 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
   return PolychromeSpriteFragmentInput{
       device_position,
       tile_position,
+      to_tile_edges(sprite.tile, atlas_size),
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
       sprite.opacity};
 }
@@ -814,8 +825,9 @@ fragment float4 polychrome_sprite_fragment(
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 color =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  float4 color = atlas_texture.sample(
+      atlas_texture_sampler,
+      clamp(input.tile_position, input.tile_edges.xy, input.tile_edges.zw));
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return float4(color.rgb, color.a * input.opacity);
   }
