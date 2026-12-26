@@ -2494,6 +2494,15 @@ impl Interactivity {
 
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_transformation(style_transformation(&style, bounds), |window| {
+                        if style.transformation.is_some()
+                            && window.a11y.is_active()
+                            && let Some(global_id) = global_id
+                        {
+                            let (drawn, scale) =
+                                (window.drawn_bounds(bounds), window.scale_factor());
+                            let id = global_id.accesskit_node_id();
+                            window.a11y.place_current(id, drawn, scale);
+                        }
                         window.with_content_mask(
                             style.overflow_mask(bounds, window.rem_size()),
                             |window| {
