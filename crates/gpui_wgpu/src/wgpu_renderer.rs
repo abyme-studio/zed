@@ -2723,10 +2723,10 @@ mod tests {
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
         Underline, linear_color_stop, linear_gradient,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
             width: DevicePixels(width),
@@ -2734,7 +2734,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -2758,12 +2758,13 @@ mod tests {
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
+            pad: Default::default(),
         }
     }
 
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
         let actual = image.get_pixel(x, y).0;
         assert!(
@@ -2775,14 +2776,14 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const RED: [u8; 4] = [255, 0, 0, 255];
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const BLUE: [u8; 4] = [0, 0, 255, 255];
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -2800,7 +2801,49 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn headless_renderer_draws_a_color_tile() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let key = gpui::RenderImageParams {
+            image_id: gpui::ImageId(1),
+            frame_index: 0,
+        };
+        // Blue, green, red and alpha, as every tile's bytes come.
+        let bytes = [0, 0, 255, 255].repeat(32 * 32);
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.into(), &mut || {
+                Ok(Some((device_size(32, 32), bytes.clone().into())))
+            })?
+            .expect("a tile");
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: tile.bounds.size.map(Into::into),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            brightness: 1.0,
+            tile,
+            grayscale: 0.0,
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        assert_pixel(&image, 16, 16, RED);
+        assert_pixel(&image, 48, 16, BLACK);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn headless_renderer_captures_each_requested_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -2826,7 +2869,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -2849,7 +2892,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn headless_renderer_rejects_invalid_sizes() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
