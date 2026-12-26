@@ -674,6 +674,10 @@ pub(super) fn add_window_methods(decl: &mut ClassBuilder) {
             sel!(keyDown:),
             window_key_down as extern "C" fn(_, Sel, *mut AnyObject),
         );
+        decl.add_method(
+            sel!(accessibilityFocusedUIElement),
+            window_accessibility_focused_element as extern "C" fn(_, Sel) -> *mut AnyObject,
+        );
     }
 }
 
@@ -692,6 +696,34 @@ pub(super) fn add_view_methods(decl: &mut ClassBuilder) {
             sel!(resignFirstResponder),
             resign_first_responder as extern "C" fn(_, Sel) -> Bool,
         );
+    }
+}
+
+/// The element that has the focus, for assistive technology.
+///
+/// AppKit's own answer starts at the first responder, GPUI's view, which knows no elements: the
+/// accessibility adapter is on the content view around it. The adapter names none while a native
+/// view is first responder, and AppKit's answer is right then.
+extern "C" fn window_accessibility_focused_element(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    // SAFETY: `this` is a live GPUI window.
+    unsafe {
+        // The state is locked while a window is still being set up, before it has an adapter.
+        let has_adapter = window_state_if_set(this).is_some_and(|window_state| {
+            window_state
+                .try_lock()
+                .is_some_and(|lock| lock.accesskit_adapter.is_some())
+        });
+        if has_adapter {
+            let content_view: *mut AnyObject = msg_send![this, contentView];
+            if !content_view.is_null() {
+                let focused: *mut AnyObject =
+                    msg_send![content_view, accessibilityFocusedUIElement];
+                if !focused.is_null() {
+                    return focused;
+                }
+            }
+        }
+        msg_send![super(this, window_superclass(this)), accessibilityFocusedUIElement]
     }
 }
 
