@@ -259,12 +259,27 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    /// Draws the view again once the frame drawn has had its delay.
+    next_frame: Option<Task<()>>,
 }
 
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
+    /// How long the frame has left, if the image is animated and is to go on.
+    remaining: Option<Duration>,
     replacement: Option<AnyElement>,
+}
+
+/// How long an animated image shows a frame of this delay. As in browsers, one too short to have
+/// been meant is 100 ms.
+fn frame_duration(delay: image::Delay) -> Duration {
+    let duration = Duration::from(delay);
+    if duration < Duration::from_millis(20) {
+        Duration::from_millis(100)
+    } else {
+        duration
+    }
 }
 
 impl Element for Img {
@@ -288,6 +303,7 @@ impl Element for Img {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
+            remaining: None,
             replacement: None,
         };
 
@@ -297,8 +313,13 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    next_frame: None,
                 })
             });
+
+            if let Some(state) = &mut state {
+                state.next_frame = None;
+            }
 
             let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
@@ -326,21 +347,29 @@ impl Element for Img {
                                 state.frame_index = state.frame_index.min(max_frame_index);
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
-                                        let current_time = Instant::now();
-                                        if let Some(last_frame_time) = state.last_frame_time {
-                                            let elapsed = current_time - last_frame_time;
-                                            let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
-
-                                            if elapsed >= frame_duration {
-                                                state.frame_index =
-                                                    (state.frame_index + 1) % frame_count;
-                                                state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
+                                        let current_time = cx.background_executor().now();
+                                        let mut elapsed = state
+                                            .last_frame_time
+                                            .map_or(Duration::ZERO, |last| current_time - last);
+                                        let mut duration =
+                                            frame_duration(data.delay(state.frame_index));
+                                        // Frames whose time passed undrawn are skipped, at most
+                                        // once around.
+                                        for _ in 0..frame_count {
+                                            if elapsed < duration {
+                                                break;
                                             }
-                                        } else {
-                                            state.last_frame_time = Some(current_time);
+                                            elapsed -= duration;
+                                            state.frame_index =
+                                                (state.frame_index + 1) % frame_count;
+                                            duration =
+                                                frame_duration(data.delay(state.frame_index));
                                         }
+                                        if elapsed >= duration {
+                                            elapsed = Duration::ZERO;
+                                        }
+                                        state.last_frame_time = Some(current_time - elapsed);
+                                        layout_state.remaining = Some(duration - elapsed);
                                     } else {
                                         state.last_frame_time = None;
                                     }
@@ -391,13 +420,6 @@ impl Element for Img {
                                 };
                             }
 
-                            if global_id.is_some()
-                                && data.frame_count() > 1
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
-                            {
-                                window.request_animation_frame();
-                            }
                         }
                         Some(_err) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
@@ -500,6 +522,25 @@ impl Element for Img {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Only an image in view asks for its next frame, and only once that one is due.
+        if let Some(remaining) = layout_state.remaining
+            && let Some(global_id) = global_id
+            && window
+                .drawn_bounds(bounds)
+                .intersects(&window.content_mask().bounds)
+        {
+            let current_view = window.current_view();
+            let next_frame = window.spawn(cx, async move |cx| {
+                cx.background_executor().timer(remaining).await;
+                cx.update(move |_, cx| cx.notify(current_view)).ok();
+            });
+            window.with_element_state::<ImgState, _>(global_id, |state, _| {
+                let mut state = state.expect("requesting layout made the image's state");
+                state.next_frame = Some(next_frame);
+                ((), state)
+            });
+        }
+
         let source = self.source.clone();
         self.interactivity.paint(
             global_id,
@@ -1049,5 +1090,81 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    struct Animated {
+        image: Arc<RenderImage>,
+        top: Pixels,
+        renders: usize,
+    }
+
+    impl crate::Render for Animated {
+        fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().relative().size_full().overflow_hidden().child(
+                img(ImageSource::Render(self.image.clone()))
+                    .id(TEST_IMG_ID)
+                    .absolute()
+                    .top(self.top)
+                    .size(px(10.)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn animated_image_draws_at_its_own_pace_and_only_in_view(cx: &mut TestAppContext) {
+        let frame = |delay| {
+            Frame::from_parts(
+                ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(delay, 1),
+            )
+        };
+        // The second frame's delay is too short to be meant: it is shown for 100 ms.
+        let image = Arc::new(RenderImage::new(SmallVec::from_iter([frame(200), frame(0)])));
+        let (view, cx) = cx.add_window_view(|_, _| Animated {
+            image,
+            top: px(0.),
+            renders: 0,
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // How often the view is drawn over 3 s, in steps of a 60 Hz screen's frame.
+        let renders = |cx: &mut crate::VisualTestContext| {
+            let before = view.read_with(cx, |view, _| view.renders);
+            for _ in 0..188 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+            }
+            view.read_with(cx, |view, _| view.renders) - before
+        };
+        let in_view = renders(cx);
+        assert!((18..=21).contains(&in_view), "{in_view} draws for 20 frames");
+
+        view.update(cx, |view, cx| {
+            view.top = px(-50.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(renders(cx), 0, "out of view");
+
+        view.update(cx, |view, cx| {
+            view.top = px(0.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(renders(cx) >= 18, "in view again");
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+        assert_eq!(renders(cx), 0, "with reduced motion");
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        cx.run_until_parked();
+        assert!(renders(cx) >= 18, "with motion again");
+
+        cx.deactivate_window();
+        assert_eq!(renders(cx), 0, "in a window that is not active");
     }
 }
