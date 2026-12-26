@@ -380,7 +380,9 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    _ => Length::Definite(image_size.height.into()),
+                                    // A share of what it is in: its aspect ratio gives the height,
+                                    // once that share is known.
+                                    _ => Length::Auto,
                                 };
                             }
 
@@ -837,6 +839,31 @@ mod tests {
             ),
             (50, 0, 100, 100),
         );
+    }
+
+    /// A picture as wide as a share of its box is as high as its own shape makes it there.
+    #[gpui::test]
+    fn image_width_as_a_share_keeps_its_shape(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        for column in [false, true] {
+            window.draw(point(px(0.), px(0.)), size(px(300.), px(300.)), |_, _| {
+                let row = div().w(px(80.));
+                let row = if column { row.flex().flex_col() } else { row };
+                row.child(img(ImageSource::Render(image.clone())).w_full())
+                    .into_any_element()
+            });
+            let (drawn, scale_factor) = window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                let sprite = sprites.last().expect("the image should paint a sprite");
+                (sprite.bounds.size, window.scale_factor())
+            });
+            assert_eq!(
+                drawn,
+                size(px(80.).scale(scale_factor), px(40.).scale(scale_factor)),
+                "in a column: {column}"
+            );
+        }
     }
 
     #[gpui::test]
