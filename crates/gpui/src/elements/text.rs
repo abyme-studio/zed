@@ -264,7 +264,14 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, None, window, cx);
+        let layout_id = state.layout(
+            SharedString::new_static(self),
+            None,
+            None,
+            Vec::new(),
+            window,
+            cx,
+        );
         (layout_id, state)
     }
 
@@ -330,7 +337,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, None, window, cx);
+        let layout_id = state.layout(self.clone(), None, None, Vec::new(), window, cx);
         (layout_id, state)
     }
 
@@ -371,6 +378,7 @@ pub struct StyledText {
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
     inline_objects: Option<Vec<InlineObject>>,
+    inline_object_fits: Vec<InlineObjectFit>,
     paint_inline_object:
         Option<Box<dyn FnMut(usize, InlineObjectPlacement, &mut Window, &mut App)>>,
     layout: TextLayout,
@@ -385,6 +393,7 @@ impl StyledText {
             delayed_highlights: None,
             delayed_font_family_overrides: None,
             inline_objects: None,
+            inline_object_fits: Vec::new(),
             paint_inline_object: None,
             layout: TextLayout::default(),
         }
@@ -547,6 +556,16 @@ impl StyledText {
         self
     }
 
+    /// Say how each [`InlineObject`], in order, takes a line narrower than itself. One past the end
+    /// of `fits` keeps its size.
+    pub fn with_inline_object_fits(
+        mut self,
+        fits: impl IntoIterator<Item = InlineObjectFit>,
+    ) -> Self {
+        self.inline_object_fits = fits.into_iter().collect();
+        self
+    }
+
     /// Register a callback invoked during [`Element::paint`] for each visible [`InlineObject`].
     pub fn on_paint_inline_object(
         mut self,
@@ -590,9 +609,10 @@ impl Element for StyledText {
         }
 
         let inline_objects = self.inline_objects.take();
-        let layout_id = self
-            .layout
-            .layout(self.text.clone(), runs, inline_objects, window, cx);
+        let fits = mem::take(&mut self.inline_object_fits);
+        let layout_id =
+            self.layout
+                .layout(self.text.clone(), runs, inline_objects, fits, window, cx);
         (layout_id, ())
     }
 
@@ -654,6 +674,43 @@ struct TextLayoutInner {
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
     inline_object_slots: SmallVec<[Option<(usize, usize)>; 2]>,
+}
+
+/// How an [`InlineObject`] takes a line narrower than itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlineObjectFit {
+    /// It keeps its size, and runs past the line's end.
+    #[default]
+    Overflow,
+    /// It is as wide as the line, as high as it was.
+    Narrow,
+    /// It is as wide as the line, and as much lower as it is narrower.
+    Scale,
+}
+
+/// `objects`, each no wider than `wrap_width` whose fit says so.
+fn fit_inline_objects<'a>(
+    objects: &'a [InlineObject],
+    fits: &[InlineObjectFit],
+    wrap_width: Option<Pixels>,
+) -> Cow<'a, [InlineObject]> {
+    let Some(wrap_width) = wrap_width else {
+        return Cow::Borrowed(objects);
+    };
+    let mut fitted = Cow::Borrowed(objects);
+    for (index, fit) in fits.iter().enumerate().take(objects.len()) {
+        let width = objects[index].width;
+        if *fit == InlineObjectFit::Overflow || width <= wrap_width {
+            continue;
+        }
+        let object = &mut fitted.to_mut()[index];
+        object.width = wrap_width;
+        if *fit == InlineObjectFit::Scale {
+            object.ascent *= wrap_width / width;
+            object.descent *= wrap_width / width;
+        }
+    }
+    fitted
 }
 
 fn adjust_inline_objects_after_truncation(
@@ -732,6 +789,7 @@ impl TextLayout {
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         inline_objects: Option<Vec<InlineObject>>,
+        inline_object_fits: Vec<InlineObjectFit>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
@@ -762,6 +820,9 @@ impl TextLayout {
                 } else {
                     None
                 };
+
+                let inline_objects =
+                    fit_inline_objects(&inline_objects, &inline_object_fits, wrap_width);
 
                 let (truncate_width, truncation_affix, truncate_from) =
                     if let Some(text_overflow) = text_style.text_overflow.clone() {
@@ -869,7 +930,7 @@ impl TextLayout {
                             (
                                 truncated_text,
                                 truncated_runs,
-                                Cow::Borrowed(inline_objects.as_slice()),
+                                Cow::Borrowed(&*inline_objects),
                                 None,
                             )
                         }
@@ -877,7 +938,7 @@ impl TextLayout {
                         (
                             text.clone(),
                             Cow::Borrowed(&*runs),
-                            Cow::Borrowed(inline_objects.as_slice()),
+                            Cow::Borrowed(&*inline_objects),
                             None,
                         )
                     };
@@ -1609,6 +1670,53 @@ mod tests {
         assert_eq!(
             mid_objects[1].range,
             expected_second_start..(expected_second_start + '\u{fffc}'.len_utf8())
+        );
+    }
+
+    #[test]
+    fn test_fit_inline_objects() {
+        let object = |start: usize, width: f32| InlineObject {
+            range: start..start + 3,
+            width: crate::px(width),
+            ascent: crate::px(80.),
+            descent: crate::px(20.),
+        };
+        let objects = [
+            object(0, 400.),
+            object(3, 400.),
+            object(6, 400.),
+            object(9, 100.),
+        ];
+        let fits = [
+            InlineObjectFit::Overflow,
+            InlineObjectFit::Narrow,
+            InlineObjectFit::Scale,
+            InlineObjectFit::Scale,
+        ];
+        let sizes = |wrap: Option<f32>| {
+            fit_inline_objects(&objects, &fits, wrap.map(crate::px))
+                .iter()
+                .map(|o| (o.width, o.ascent, o.descent))
+                .collect::<Vec<_>>()
+        };
+        let size = |w: f32, a: f32, d: f32| (crate::px(w), crate::px(a), crate::px(d));
+        assert_eq!(
+            sizes(None),
+            [
+                size(400., 80., 20.),
+                size(400., 80., 20.),
+                size(400., 80., 20.),
+                size(100., 80., 20.)
+            ]
+        );
+        assert_eq!(
+            sizes(Some(200.)),
+            [
+                size(400., 80., 20.),
+                size(200., 80., 20.),
+                size(200., 40., 10.),
+                size(100., 80., 20.)
+            ]
         );
     }
 
