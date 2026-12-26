@@ -285,6 +285,17 @@ impl A11y {
         }
     }
 
+    /// Puts node `id`, if it is the one being built, at `drawn`: its own transformation moves,
+    /// scales or turns it, which its element asks for only once it is prepainted.
+    pub(crate) fn place_current(&mut self, id: NodeId, drawn: Bounds<Pixels>, scale: f32) {
+        if self.nodes.current_id() == Some(id)
+            && let Some(node) = self.nodes.current_node_mut()
+        {
+            node.set_bounds(rect(drawn, scale));
+            self.node_bounds.insert(id, drawn);
+        }
+    }
+
     /// Keep the last frame's state for the views this frame reuses, and push
     /// the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
@@ -451,6 +462,16 @@ pub(crate) struct A11yCheckpoint {
     children: usize,
     focus: Option<NodeId>,
     active_descendant: Option<NodeId>,
+}
+
+/// `bounds` in device pixels, as a node is given them.
+pub(crate) fn rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
+    accesskit::Rect {
+        x0: (bounds.left().0 * scale) as f64,
+        y0: (bounds.top().0 * scale) as f64,
+        x1: (bounds.right().0 * scale) as f64,
+        y1: (bounds.bottom().0 * scale) as f64,
+    }
 }
 
 /// What a frame reported, kept while the next one is drawn.
@@ -630,6 +651,10 @@ impl A11yNodeBuilder {
         }
         self.all_nodes.push((id, node));
         true
+    }
+
+    fn current_id(&self) -> Option<NodeId> {
+        self.ids_stack.last().copied()
     }
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {

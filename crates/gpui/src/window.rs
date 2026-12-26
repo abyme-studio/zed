@@ -5077,6 +5077,12 @@ impl Window {
         }
     }
 
+    /// Where `bounds`, in the coordinates being laid out in, are drawn in the window: the smallest
+    /// bounds that contain them once [`Window::with_transformation`] has moved, scaled and turned them.
+    pub(crate) fn drawn_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        self.content_mask().transform.transform_bounds(bounds)
+    }
+
     /// Invoke the given function with what it paints and the hitboxes it inserts moved, scaled or
     /// rotated by `transformation`, which maps the coordinates they are laid out in to the current
     /// ones, its translation in logical pixels. Hit testing maps the mouse back through it, so a
@@ -13080,6 +13086,52 @@ mod transformation_tests {
             );
         })
         .expect("draw window");
+    }
+
+    /// An assistive technology is told where a moved element is drawn, not where it was laid out,
+    /// and its press lands there.
+    #[gpui::test]
+    fn an_accessibility_node_is_where_its_element_is_drawn(cx: &mut TestAppContext) {
+        struct Sheet(Rc<Cell<usize>>);
+        impl Render for Sheet {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let pressed = self.0.clone();
+                let button = div()
+                    .id("button")
+                    .role(accesskit::Role::Button)
+                    .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                        pressed.set(pressed.get() + 1)
+                    })
+                    .size(px(20.));
+                div().size_full().child(
+                    div()
+                        .id("sheet")
+                        .role(accesskit::Role::Dialog)
+                        .size(px(100.))
+                        .transform(Transformation::translate(point(px(30.), px(40.))))
+                        .child(button),
+                )
+            }
+        }
+        let pressed = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, _| Sheet(pressed.clone()));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_accessibility_activation();
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor() as f64;
+            let (nodes, _) = window.accessibility_nodes();
+            let node = |role| nodes.iter().find(|(_, node)| node.role() == role).unwrap();
+            let place = |role| {
+                let bounds = node(role).1.bounds().unwrap();
+                [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(|edge| edge / scale)
+            };
+            assert_eq!(place(accesskit::Role::Dialog), [30., 40., 130., 140.]);
+            assert_eq!(place(accesskit::Role::Button), [30., 40., 50., 60.]);
+            let button = node(accesskit::Role::Button).0;
+            window.simulate_accessibility_action(button, accesskit::Action::Click, cx);
+        })
+        .expect("draw window");
+        assert_eq!(pressed.get(), 1);
     }
 
     #[gpui::test]
