@@ -96,8 +96,9 @@ pub enum Keyboard {
     /// empty for none). The view offers Android's autofill for it.
     Editor { input_type: u32, action: u32, autocomplete: String },
     /// The focused input's text around the caret, its selection and composing region (UTF-16),
-    /// after the view's edit `seq` (`edit`): the view drops it if it has edited since.
-    State { seq: u32, state: TextInputState },
+    /// after the view's edit `seq` (`edit`): the view drops it if it has edited since, else it says
+    /// `number` with each edit it makes from there.
+    State { seq: u32, number: u32, state: TextInputState },
     /// Where the caret is, then each character of the composing region, in the view's device
     /// pixels: the caret's x, top, baseline and bottom, then each character's left, top, right and
     /// bottom. The view gives it to the IME as `CursorAnchorInfo`.
@@ -243,11 +244,12 @@ pub fn key(id: u64, code: u32, meta: u32, down: bool, repeat: i32, typed: u32, b
 }
 
 /// The IME's edit `seq` to window `id`'s focused input, in the text the view holds (UTF-16
-/// offsets): `replaced` became `text` (none: only the selection or composing region moved), then
-/// the selection and the composing region if any.
+/// offsets), which began as text `on` (`Keyboard::State`'s `number`): `replaced` became `text` (none:
+/// only the selection or composing region moved), then the selection and the composing region if any.
 pub fn edit(
     id: u64,
     seq: u32,
+    on: u32,
     replaced: Option<(usize, usize)>,
     text: String,
     selection: (usize, usize),
@@ -256,7 +258,7 @@ pub fn edit(
     let span = |(start, end): (usize, usize)| TextSpan { start, end };
     tell(Told::Edit(
         id,
-        Edit { seq, replaced: replaced.map(span), text, selection: span(selection), compose_region: compose.map(span) },
+        Edit { seq, on, replaced: replaced.map(span), text, selection: span(selection), compose_region: compose.map(span) },
     ));
 }
 

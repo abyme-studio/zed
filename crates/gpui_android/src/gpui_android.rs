@@ -10,6 +10,7 @@
 pub mod android;
 
 pub mod motion;
+pub mod typed_text;
 
 #[cfg(target_os = "android")]
 pub use android::{AndroidPlatform, activity, assets, current_platform, files_dir, start, vm};
