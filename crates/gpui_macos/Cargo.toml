@@ -22,6 +22,11 @@ name = "focused_element"
 path = "tests/focused_element.rs"
 harness = false
 
+[[test]]
+name = "key_equivalent"
+path = "tests/key_equivalent.rs"
+harness = false
+
 [features]
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "gpui_apple/bench-support"]
