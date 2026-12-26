@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use crate::android::CallbackSlot;
 use gpui::{
-    Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration, TextInputMode,
+    Autocapitalize, FocusId, PlatformInputHandler, TextInputAction, TextInputConfiguration, TextInputMode,
     TextInputStateChange,
 };
 
@@ -153,31 +153,58 @@ pub(crate) struct TextInput {
     seq: Cell<u32>,
     /// The caret and composing characters we last said (`Keyboard::Anchor`).
     anchor: RefCell<Vec<f32>>,
+    /// The input the view's text is of.
+    field: Cell<Option<FocusId>>,
+    /// The keyboard is to come up with the text we send next.
+    showing: Cell<bool>,
+    /// A `settle` is on its way.
+    settling: Cell<bool>,
 }
 
 impl TextInput {
-    pub(crate) fn state_changed(
-        &self,
-        keyboard: Keyboard,
-        handlers: &CallbackSlot<PlatformInputHandler>,
-        change: TextInputStateChange,
-    ) {
+    /// GPUI says so inside an update, where its input handler cannot be read. True when the caller is
+    /// to call `settle` once that update is over.
+    pub(crate) fn state_changed(&self, keyboard: Keyboard, change: TextInputStateChange) -> bool {
         match change {
             TextInputStateChange::FocusGained => {
                 self.mirror.replace(None);
-                self.push(keyboard, handlers);
-                keyboard.show();
+                self.showing.set(true);
             }
             TextInputStateChange::FocusLost => {
                 self.mirror.replace(None);
                 self.anchor.replace(Vec::new());
+                self.field.set(None);
+                self.showing.set(false);
                 keyboard.hide();
+                return false;
             }
             TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
-                if !self.native_edit.get() {
-                    self.push(keyboard, handlers);
+                if self.native_edit.get() {
+                    return false;
                 }
             }
+        }
+        !self.settling.replace(true)
+    }
+
+    /// The input GPUI's handler is of, as each draw sets it: GPUI says no focus was gained when it goes
+    /// from one input to another. True as in `state_changed`.
+    pub(crate) fn set_field(&self, field: Option<FocusId>) -> bool {
+        let previous = self.field.replace(field);
+        if previous == field || previous.is_none() || field.is_none() {
+            return false;
+        }
+        self.mirror.replace(None);
+        self.showing.set(true);
+        !self.settling.replace(true)
+    }
+
+    /// Sends the view what the focused input holds, then the keyboard when it is to come up.
+    pub(crate) fn settle(&self, keyboard: Keyboard, handlers: &CallbackSlot<PlatformInputHandler>) {
+        self.settling.set(false);
+        self.push(keyboard, handlers);
+        if self.showing.replace(false) {
+            keyboard.show();
         }
     }
 
