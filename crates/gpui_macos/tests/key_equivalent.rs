@@ -1,7 +1,8 @@
 //! A key that another view in the window has: AppKit asks GPUI's view to perform it as a key
 //! equivalent first, and it must not reach that view's input context, which would write an arrow
 //! key's own character into the other view's text. Nor must a Cmd key while a word is composed: the
-//! input method would keep it from the app. AppKit makes a window on the main thread alone,
+//! input method would keep it from the app. One press of cmd-=, which AppKit offers twice, is heard
+//! once. AppKit makes a window on the main thread alone,
 //! so this test has no harness. The window is never shown.
 
 #[cfg(target_os = "macos")]
@@ -19,6 +20,7 @@ fn main() {
     use objc2_foundation::{NSPoint, NSString};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
+        cell::Cell,
         ops::Range,
         ptr,
         rc::Rc,
@@ -117,12 +119,12 @@ fn main() {
             div()
                 .track_focus(&self.0)
                 .on_key_down(|event: &KeyDownEvent, _, _| {
-                    let key = if event.keystroke.modifiers.platform {
-                        "k"
+                    let keys: &[&str] = if event.keystroke.modifiers.platform {
+                        &["k", "=", "+"]
                     } else {
-                        "left"
+                        &["left"]
                     };
-                    assert_eq!(event.keystroke.key, key);
+                    assert!(keys.contains(&event.keystroke.key.as_str()));
                     HEARD.fetch_add(1, SeqCst);
                 })
                 .size_full()
@@ -204,22 +206,33 @@ fn main() {
                 // The arrow as the hardware's: with fn and the numeric pad.
                 let left = (&*left, (1usize << 23) | (1 << 21), 123u16);
                 let command_k = (&*letter, 1usize << 20, 40u16);
-                let press = |(characters, modifiers, code): (&NSString, usize, u16)| {
-                    let event: *mut AnyObject = msg_send![
+                let event = |(characters, modifiers, code): (&NSString, usize, u16),
+                             time: f64|
+                 -> *mut AnyObject {
+                    msg_send![
                         class!(NSEvent),
                         keyEventWithType: 10usize,
                         location: NSPoint::new(0., 0.),
                         modifierFlags: modifiers,
-                        timestamp: 1f64,
+                        timestamp: time,
                         windowNumber: 0isize,
                         context: ptr::null_mut::<AnyObject>(),
                         characters: characters,
                         charactersIgnoringModifiers: characters,
                         isARepeat: false,
                         keyCode: code
-                    ];
-                    let performed: bool = msg_send![native_window, performKeyEquivalent: event];
+                    ]
+                };
+                // Each press has a time of its own, as the hardware's have.
+                let time = Cell::new(1f64);
+                let offer = |key| {
+                    let performed: bool =
+                        msg_send![native_window, performKeyEquivalent: event(key, time.get())];
                     assert!(!performed, "nothing here takes the key");
+                };
+                let press = |key| {
+                    time.set(time.get() + 1.);
+                    offer(key);
                 };
 
                 for (responder, asked) in [(field, false), (view, true)] {
@@ -249,9 +262,24 @@ fn main() {
                         "a word being composed has every key but Cmd's first"
                     );
                 }
+
+                // What AppKit does with one press of cmd-= that nobody takes: "=", then "+", as another
+                // event of the same time and key, then the key down, as the first.
+                COMPOSING.store(false, SeqCst);
+                let (equal, plus) = (NSString::from_str("="), NSString::from_str("+"));
+                let equal = (&*equal, 1usize << 20, 24u16);
+                let plus = (&*plus, 1usize << 20, 24u16);
+                HEARD.store(0, SeqCst);
+                for heard in 1..=2 {
+                    press(equal);
+                    offer(plus);
+                    let _: () = msg_send![view, keyDown: event(equal, time.get())];
+                    assert_eq!(HEARD.load(SeqCst), heard, "GPUI hears each press once");
+                }
             }
             println!("a key another view has stays out of the input context ... ok");
             println!("a Cmd key in a composed word stays out of it too ... ok");
+            println!("a press of cmd-= offered twice is heard once ... ok");
             std::process::exit(0);
         })
         .detach();
