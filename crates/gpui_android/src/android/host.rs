@@ -118,12 +118,27 @@ pub(crate) fn config() -> Config {
     *host().config.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the configuration again (the activity's `onConfigurationChanged`).
+/// Reads the configuration again (the activity's `onConfigurationChanged`), on GPUI's thread. Asked of
+/// the activity's assets now: Android gives it new ones with a new configuration, and those kept from
+/// its start stay as they were.
 pub(crate) fn reread_config() -> Config {
     let host = host();
-    let config = read_config(host.assets);
-    *host.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
-    config
+    match config_now(host) {
+        Ok(config) => *host.config.lock().unwrap_or_else(|e| e.into_inner()) = config,
+        Err(e) => log::error!("gpui_android: the changed configuration is not reachable: {e}"),
+    }
+    config()
+}
+
+fn config_now(host: &Host) -> jni::errors::Result<Config> {
+    let mut env = host.vm.attach_current_thread()?;
+    let activity = host.activity.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    env.with_local_frame(4, |env| {
+        let assets = env.call_method(&activity, "getAssets", "()Landroid/content/res/AssetManager;", &[])?.l()?;
+        // SAFETY: a live AssetManager object on this thread's env; it is read before the frame lets it go.
+        let native = unsafe { ndk_sys::AAssetManager_fromJava(env.get_raw().cast(), assets.as_raw().cast()) };
+        NonNull::new(native).map(read_config).ok_or(jni::errors::Error::NullPtr("the activity's AAssetManager"))
+    })
 }
 
 /// The process's Java VM.
