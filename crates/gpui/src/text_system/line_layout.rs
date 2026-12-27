@@ -338,11 +338,13 @@ impl LineLayout {
             return boundaries;
         }
 
-        // No width under the text's width over its line count keeps the count, so the search
-        // starts there. Fewer lines never come from a narrower width.
+        // No width under the text's width over its line count keeps the count, and one under the
+        // widest word cuts it, so the search starts there. Fewer lines never come from a narrower
+        // width.
         let mut narrowest = boundaries;
         let mut fits = wrap_width;
-        let mut too_narrow = (self.width / lines as f32).min(wrap_width);
+        let widest_word = self.min_content_width(text, inline_objects, wrap_options.word_break);
+        let mut too_narrow = (self.width / lines as f32).max(widest_word).min(wrap_width);
         while fits - too_narrow > px(0.5) {
             let width = (fits + too_narrow) / 2.;
             let boundaries = wrap_at(width);
@@ -2715,6 +2717,10 @@ mod tests {
         assert_eq!(wrap_indices(&auto), vec![12]);
         assert_eq!(wrap_indices(&balanced), vec![9]);
         assert_eq!(balanced.width(), auto.width());
+
+        // A word that fits the box stays whole, though a narrower width that cuts it keeps the count.
+        let long_word = shape("abcdefghijk bb cc", TextWrapStyle::Balance, None);
+        assert_eq!(wrap_indices(&long_word), vec![12]);
 
         // One line, or a clamped paragraph, wraps as auto. The clamp is not in the cache's key,
         // so the clamped paragraph is new text.
