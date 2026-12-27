@@ -685,6 +685,8 @@ struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
+    // When the last key equivalent was pressed and its key code: the same press can be offered twice.
+    last_key_equivalent_press: Option<(f64, u16)>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
     /// The last mouse event's pointer (`PlatformWindow::pointer`): a tablet's pen, or the mouse.
     pointer: Option<gpui::PointerInfo>,
@@ -1204,6 +1206,7 @@ impl MacWindow {
                     appearance_changed_callback: None,
                     input_handler: None,
                     last_key_equivalent: None,
+                    last_key_equivalent_press: None,
                     last_left_mouse_down_event: None,
                     pointer: None,
                     synthetic_drag_counter: 0,
@@ -3158,6 +3161,18 @@ extern "C" fn handle_key_event(
             // makes no distinction between these two types of events, so we need to ignore
             // the "key down" event if we've already just processed its "key equivalent" version.
             if key_equivalent {
+                // AppKit offers one press of cmd-= twice when nobody took the first: as "=", then as
+                // "+", so that a menu's cmd-+ hears it. The second is the same press, not another; the
+                // "key down" that follows has the first one's characters.
+                let press: (f64, u16) = unsafe {
+                    (
+                        msg_send![native_event, timestamp],
+                        msg_send![native_event, keyCode],
+                    )
+                };
+                if lock.last_key_equivalent_press.replace(press) == Some(press) {
+                    return Bool::NO;
+                }
                 lock.last_key_equivalent = Some(key_down_event.clone());
             } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
                 return Bool::NO;
