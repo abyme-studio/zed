@@ -55,6 +55,9 @@ const MIN_EDGE_CHARS: usize = 64;
 /// virtual-keyboard control, and [`ImeMirror::schedule_sync`].
 pub(crate) struct ImeMirror {
     element: web_sys::HtmlTextAreaElement,
+    /// Whether focus may summon the virtual keyboard, and the input mode it then has.
+    virtual_keyboard: Cell<bool>,
+    input_mode: Cell<Option<&'static str>>,
     /// The mirror text most recently synced to (or observed in) the hidden
     /// element. `input` events diff the element's new value against this to
     /// recover what edit the IME performed.
@@ -116,14 +119,10 @@ impl ImeMirror {
         // invites the browser to summon the virtual keyboard on the next
         // user gesture — including a scroll. Suppress the virtual keyboard
         // until an editable tap, without disabling hardware IME composition.
-        if touch_input {
-            element
-                .set_attribute("inputmode", "none")
-                .map_err(|error| anyhow::anyhow!("Failed to configure input mode: {error:?}"))?;
-        }
-
         let this = Self {
             element,
+            virtual_keyboard: Cell::new(!touch_input),
+            input_mode: Cell::new(None),
             text: RefCell::new(String::new()),
             selection: Cell::new((0, 0)),
             window_hint: Cell::new(0),
@@ -186,10 +185,26 @@ impl ImeMirror {
             TextInputMode::Email => Some("email"),
             TextInputMode::Url => Some("url"),
         };
-        match input_mode {
-            Some(mode) => element.set_attribute("inputmode", mode).ok(),
-            None => element.remove_attribute("inputmode").ok(),
+        self.input_mode.set(input_mode);
+        self.write_input_mode();
+    }
+
+    /// The configured input mode, or `none` while the virtual keyboard is suppressed: a
+    /// configuration that arrives meanwhile must not let it back in.
+    fn write_input_mode(&self) {
+        let mode = if self.virtual_keyboard.get() {
+            self.input_mode.get()
+        } else {
+            Some("none")
         };
+        let element: &web_sys::Element = self.element.as_ref();
+        let written = match mode {
+            Some(mode) => element.set_attribute("inputmode", mode),
+            None => element.remove_attribute("inputmode"),
+        };
+        if let Err(error) = written {
+            log::warn!("Failed to configure input mode: {error:?}");
+        }
     }
 
     pub(crate) fn event_target(&self) -> &web_sys::EventTarget {
@@ -231,12 +246,8 @@ impl ImeMirror {
     }
 
     pub(crate) fn set_virtual_keyboard_enabled(&self, enabled: bool) {
-        if let Err(error) = self
-            .element
-            .set_attribute("inputmode", if enabled { "text" } else { "none" })
-        {
-            log::warn!("Failed to configure input mode: {error:?}");
-        }
+        self.virtual_keyboard.set(enabled);
+        self.write_input_mode();
     }
 
     pub(crate) fn remove(&self) {
