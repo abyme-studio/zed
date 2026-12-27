@@ -385,10 +385,15 @@ impl WebWindowInner {
         if !self.input_method_wrote.take() && !self.is_composing.get() {
             return;
         }
-        // The browser ends its composition as the field loses the focus.
-        self.focus_ime_mirror();
-        if self.is_composing.take() {
+        // The word is kept before the field loses the focus: Safari then ends
+        // the composition with no text in the event, which would take the word
+        // out, though its field keeps it.
+        let composing = self.is_composing.take();
+        if composing {
             self.with_input_handler(|handler| handler.unmark_text());
+        }
+        self.focus_ime_mirror();
+        if composing {
             self.ime_mirror.adopt_element_state();
             self.schedule_ime_mirror_sync();
         }
