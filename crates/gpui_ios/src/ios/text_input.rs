@@ -9,7 +9,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSCopying, NSDictionary,
-    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSString, NSUndoManager,
+    NSObjectNSDelayedPerforming, NSObjectProtocol, NSOrthography, NSRange, NSString, NSUndoManager,
 };
 use objc2_ui_kit::*;
 use std::{
@@ -302,7 +302,9 @@ define_class!(
     unsafe impl UITextInputTraits for TextInputView {
         #[unsafe(method(keyboardType))]
         fn keyboard_type(&self) -> UIKeyboardType {
-            keyboard_type(self.ivars().configuration.borrow().input_mode)
+            let mode = self.ivars().configuration.borrow().input_mode;
+            if mode == TextInputMode::Verbatim && writes_other_scripts(self.mtm()) { return UIKeyboardType::Default; }
+            keyboard_type(mode)
         }
         #[unsafe(method(autocorrectionType))]
         fn autocorrection_type(&self) -> UITextAutocorrectionType {
@@ -319,6 +321,20 @@ define_class!(
         #[unsafe(method(inlinePredictionType))]
         fn inline_prediction_type(&self) -> UITextInlinePredictionType {
             if self.ivars().configuration.borrow().suggestions { UITextInlinePredictionType::Yes } else { UITextInlinePredictionType::No }
+        }
+        /// Quotes, dashes and spaces stay as typed where nothing is corrected: a curly quote is
+        /// another character to a shell or a program.
+        #[unsafe(method(smartQuotesType))]
+        fn smart_quotes_type(&self) -> UITextSmartQuotesType {
+            if self.ivars().configuration.borrow().autocorrect { UITextSmartQuotesType::Default } else { UITextSmartQuotesType::No }
+        }
+        #[unsafe(method(smartDashesType))]
+        fn smart_dashes_type(&self) -> UITextSmartDashesType {
+            if self.ivars().configuration.borrow().autocorrect { UITextSmartDashesType::Default } else { UITextSmartDashesType::No }
+        }
+        #[unsafe(method(smartInsertDeleteType))]
+        fn smart_insert_delete_type(&self) -> UITextSmartInsertDeleteType {
+            if self.ivars().configuration.borrow().autocorrect { UITextSmartInsertDeleteType::Default } else { UITextSmartInsertDeleteType::No }
         }
         #[unsafe(method(returnKeyType))]
         fn return_key_type(&self) -> UIReturnKeyType {
@@ -855,6 +871,22 @@ fn checked_offset(position: usize, offset: isize, document_length: usize) -> Opt
     (position <= document_length).then_some(position)
 }
 
+/// Whether the person has a keyboard of a script other than Latin, which a keyboard asked for
+/// ASCII alone would leave out.
+fn writes_other_scripts(mtm: MainThreadMarker) -> bool {
+    UITextInputMode::activeInputModes(mtm)
+        .iter()
+        .filter_map(|mode| mode.primaryLanguage())
+        .any(|language| other_script(&language.to_string()))
+}
+
+/// Whether `language`, a keyboard's `primaryLanguage`, is written in a script other than Latin,
+/// which iOS says of what is no language too (`emoji`).
+fn other_script(language: &str) -> bool {
+    let script = NSOrthography::defaultOrthographyForLanguage(&NSString::from_str(language)).dominantScript();
+    script.to_string() != "Latn"
+}
+
 /// The keyboard a field's `inputmode` asks for. iOS shows a keyboard for `none` too.
 fn keyboard_type(mode: TextInputMode) -> UIKeyboardType {
     match mode {
@@ -865,6 +897,7 @@ fn keyboard_type(mode: TextInputMode) -> UIKeyboardType {
         TextInputMode::Search => UIKeyboardType::WebSearch,
         TextInputMode::Email => UIKeyboardType::EmailAddress,
         TextInputMode::Url => UIKeyboardType::URL,
+        TextInputMode::Verbatim => UIKeyboardType::ASCIICapable,
     }
 }
 
@@ -933,8 +966,19 @@ pub(super) mod tests {
             (TextInputMode::Search, UIKeyboardType::WebSearch),
             (TextInputMode::Email, UIKeyboardType::EmailAddress),
             (TextInputMode::Url, UIKeyboardType::URL),
+            (TextInputMode::Verbatim, UIKeyboardType::ASCIICapable),
         ] {
             assert_eq!(keyboard_type(mode), keyboard, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_keyboard_of_another_script_is_known_by_its_language() {
+        for language in ["ja-JP", "zh-Hans", "zh-Hant-TW", "ko-KR", "ru-RU", "ar", "he-IL", "hi", "th-TH", "el-GR"] {
+            assert!(other_script(language), "{language}");
+        }
+        for language in ["en-US", "de-DE", "vi-VN", "tr", "pl", "emoji", "dictation", ""] {
+            assert!(!other_script(language), "{language}");
         }
     }
 
@@ -1136,6 +1180,7 @@ pub(super) mod tests {
             UITextAutocapitalizationType::Sentences
         );
         assert_eq!(view.spellCheckingType(), UITextSpellCheckingType::Yes);
+        assert_eq!(view.smartQuotesType(), UITextSmartQuotesType::Default);
         assert_eq!(view.returnKeyType(), UIReturnKeyType::Search);
         view.set_keyboard_visible(false);
         view.reconcile_text_input(sel!(reconcileTextInput));

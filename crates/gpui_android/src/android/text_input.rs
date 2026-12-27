@@ -50,6 +50,7 @@ impl InputType {
     const TYPE_NUMBER_FLAG_DECIMAL: Self = Self(0x2000);
     const TYPE_TEXT_VARIATION_EMAIL_ADDRESS: Self = Self(0x20);
     const TYPE_TEXT_VARIATION_URI: Self = Self(0x10);
+    const TYPE_TEXT_VARIATION_VISIBLE_PASSWORD: Self = Self(0x90);
     const TYPE_TEXT_FLAG_CAP_CHARACTERS: Self = Self(0x1000);
     const TYPE_TEXT_FLAG_CAP_WORDS: Self = Self(0x2000);
     const TYPE_TEXT_FLAG_CAP_SENTENCES: Self = Self(0x4000);
@@ -212,6 +213,8 @@ impl TextInput {
             TextInputMode::Tel => (InputType::TYPE_CLASS_PHONE, false),
             TextInputMode::Email => (InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_VARIATION_EMAIL_ADDRESS, true),
             TextInputMode::Url => (InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_VARIATION_URI, true),
+            // A keyboard may correct in spite of `NO_SUGGESTIONS`; what may be a password it types as it is.
+            TextInputMode::Verbatim => (InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, true),
             TextInputMode::Text | TextInputMode::Search | TextInputMode::None => (InputType::TYPE_CLASS_TEXT, true),
         };
         if text {

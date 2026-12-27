@@ -177,7 +177,7 @@ impl ImeMirror {
             None => element.remove_attribute("enterkeyhint").ok(),
         };
         let input_mode = match configuration.input_mode {
-            TextInputMode::Text => None,
+            TextInputMode::Text | TextInputMode::Verbatim => None,
             TextInputMode::None => Some("none"),
             TextInputMode::Decimal => Some("decimal"),
             TextInputMode::Numeric => Some("numeric"),

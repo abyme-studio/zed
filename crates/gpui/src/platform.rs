@@ -2708,6 +2708,10 @@ pub enum TextInputMode {
     Email,
     /// Text, for a URL.
     Url,
+    /// Text taken as it is typed, for a terminal: a keyboard that neither suggests nor corrects,
+    /// on Android one of Latin letters alone. Not among the attribute's values: on the web it is
+    /// `Text`.
+    Verbatim,
 }
 
 /// Automatic capitalization applied by software keyboards.
