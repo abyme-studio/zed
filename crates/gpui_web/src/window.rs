@@ -1086,7 +1086,9 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.inner.move_ime_mirror(bounds);
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 

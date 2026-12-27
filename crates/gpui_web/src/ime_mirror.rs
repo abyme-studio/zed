@@ -107,6 +107,14 @@ impl ImeMirror {
         style.set_property("width", "1px").ok();
         style.set_property("height", "1px").ok();
         style.set_property("opacity", "0").ok();
+        // The input method opens its list of candidates by the composed text's
+        // own box in here. One line per paragraph, no insets and next to no
+        // width: all of that text is where the element stands (`move_to`).
+        style.set_property("white-space", "pre").ok();
+        style.set_property("padding", "0").ok();
+        style.set_property("border", "0").ok();
+        style.set_property("transform", "scaleX(0.01)").ok();
+        style.set_property("transform-origin", "0 0").ok();
         // Android Chrome zooms the visual viewport onto a focused text input
         // whose font is smaller than 16px; with page zoom disabled the user
         // can never zoom back out, so keep the hidden IME input at 16px.
@@ -204,6 +212,21 @@ impl ImeMirror {
         };
         if let Err(error) = written {
             log::warn!("Failed to configure input mode: {error:?}");
+        }
+    }
+
+    /// Moves the element to (`left`, `top`) of the viewport, `height` high: the
+    /// browser tells the input method that its caret is there.
+    pub(crate) fn move_to(&self, left: f64, top: f64, height: f64) {
+        let style = self.element.style();
+        let height = format!("{}px", height.max(1.));
+        for (name, value) in [
+            ("left", format!("{left}px")),
+            ("top", format!("{top}px")),
+            ("line-height", height.clone()),
+            ("height", height),
+        ] {
+            style.set_property(name, &value).ok();
         }
     }
 
