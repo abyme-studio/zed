@@ -35,6 +35,7 @@ pub(crate) struct EventListenerHandle {
     target: web_sys::EventTarget,
     event_name: &'static str,
     closure: Closure<dyn FnMut(JsValue)>,
+    capture: bool,
 }
 
 impl EventListenerHandle {
@@ -51,6 +52,29 @@ impl EventListenerHandle {
             target: target.clone(),
             event_name,
             closure,
+            capture: false,
+        }
+    }
+
+    /// Registers for the capture phase, before the target's own listeners.
+    fn add_capture(
+        target: &web_sys::EventTarget,
+        event_name: &'static str,
+        handler: impl FnMut(JsValue) + 'static,
+    ) -> Self {
+        let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
+        target
+            .add_event_listener_with_callback_and_bool(
+                event_name,
+                closure.as_ref().unchecked_ref(),
+                true,
+            )
+            .ok();
+        Self {
+            target: target.clone(),
+            event_name,
+            closure,
+            capture: true,
         }
     }
 
@@ -79,6 +103,7 @@ impl EventListenerHandle {
             target: target.clone(),
             event_name,
             closure,
+            capture: false,
         }
     }
 }
@@ -86,9 +111,10 @@ impl EventListenerHandle {
 impl Drop for EventListenerHandle {
     fn drop(&mut self) {
         self.target
-            .remove_event_listener_with_callback(
+            .remove_event_listener_with_callback_and_bool(
                 self.event_name,
                 self.closure.as_ref().unchecked_ref(),
+                self.capture,
             )
             .ok();
     }
@@ -155,6 +181,7 @@ impl ClickState {
 impl WebWindowInner {
     pub fn register_event_listeners(self: &Rc<Self>) -> WebEventListeners {
         let mut handles = vec![
+            self.register_word_end(),
             self.register_pointer_down(),
             self.register_pointer_up(),
             self.register_pointer_cancel(),
@@ -243,6 +270,28 @@ impl WebWindowInner {
         changed
     }
 
+    /// Heard on the window, ahead of the canvas: what the application draws of
+    /// the finished word can be on screen before the press is hit-tested.
+    fn register_word_end(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        EventListenerHandle::add_capture(
+            self.browser_window.as_ref(),
+            "pointerdown",
+            move |event: JsValue| {
+                let event: web_sys::PointerEvent = event.unchecked_into();
+                let canvas: &JsValue = this.canvas.as_ref();
+                if event.pointer_type() != "touch"
+                    && event.target().is_some_and(|target| {
+                        let target: &JsValue = target.as_ref();
+                        target == canvas
+                    })
+                {
+                    this.press_ends_word();
+                }
+            },
+        )
+    }
+
     fn register_pointer_down(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen("pointerdown", move |event: JsValue| {
@@ -303,7 +352,6 @@ impl WebWindowInner {
             );
             let time = js_sys::Date::now();
 
-            this.press_ends_word();
             this.pressed_button.set(Some(button));
             let mut click_count = this.click_state.borrow_mut().register_click(position, time);
             if button == MouseButton::Right && event.button() == 0 {
