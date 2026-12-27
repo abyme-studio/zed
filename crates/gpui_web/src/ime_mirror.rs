@@ -107,14 +107,23 @@ impl ImeMirror {
         style.set_property("width", "1px").ok();
         style.set_property("height", "1px").ok();
         style.set_property("opacity", "0").ok();
+        // It may lie over the canvas, whose presses these are.
+        style.set_property("pointer-events", "none").ok();
         // The input method opens its list of candidates by the composed text's
         // own box in here. One line per paragraph, no insets and next to no
         // width: all of that text is where the element stands (`move_to`).
-        style.set_property("white-space", "pre").ok();
-        style.set_property("padding", "0").ok();
-        style.set_property("border", "0").ok();
-        style.set_property("transform", "scaleX(0.01)").ok();
-        style.set_property("transform-origin", "0 0").ok();
+        // A touch device's keyboard shows the candidates itself.
+        if !touch_input {
+            for (name, value) in [
+                ("white-space", "pre"),
+                ("padding", "0"),
+                ("border", "0"),
+                ("transform", "scaleX(0.01)"),
+                ("transform-origin", "0 0"),
+            ] {
+                style.set_property(name, value).ok();
+            }
+        }
         // Android Chrome zooms the visual viewport onto a focused text input
         // whose font is smaller than 16px; with page zoom disabled the user
         // can never zoom back out, so keep the hidden IME input at 16px.
