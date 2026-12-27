@@ -89,11 +89,14 @@ impl Deferred {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use crate::{
-        Context, Entity, StyleRefinement, TestAppContext, Window, anchored, deferred, div, point,
-        prelude::*, px, size,
+        Context, Entity, Hsla, StyleRefinement, TestAppContext, Window, anchored, deferred, div,
+        point, prelude::*, px, size,
     };
 
     struct SubscriptionLeaf {
@@ -146,6 +149,47 @@ mod tests {
                 panel.into_any_element()
             }
         }
+    }
+
+    /// The text colors a canvas reads as it is prepainted and as it is painted.
+    type ColorsRead = Rc<RefCell<Vec<Hsla>>>;
+
+    struct Inheriting {
+        read: ColorsRead,
+    }
+
+    impl Render for Inheriting {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let reading = || {
+                let (prepainted, painted) = (self.read.clone(), self.read.clone());
+                crate::canvas(
+                    move |_, window, _| prepainted.borrow_mut().push(window.text_style().color),
+                    move |_, _, window, _| painted.borrow_mut().push(window.text_style().color),
+                )
+                .size(px(10.))
+            };
+            // One in the tree, one deferred, one deferred by a deferred.
+            div()
+                .text_color(crate::red())
+                .child(reading())
+                .child(deferred(reading()))
+                .child(deferred(
+                    div().text_color(crate::blue()).child(deferred(reading())),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn test_deferred_paints_in_the_text_style_it_inherits(cx: &mut TestAppContext) {
+        let read = ColorsRead::default();
+        cx.open_window(size(px(100.), px(100.)), |_, _| Inheriting {
+            read: read.clone(),
+        });
+        cx.run_until_parked();
+        let read = read.take();
+        let (prepainted, painted) = read.split_at(3);
+        assert_eq!(prepainted, [crate::red(), crate::red(), crate::blue()]);
+        assert_eq!(painted[..3], *prepainted);
     }
 
     #[gpui::test]
