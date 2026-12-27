@@ -462,6 +462,11 @@ impl CanvasFont {
         if !color && !self.descriptor.family.starts_with('.') {
             families.push(quote_family(&self.descriptor.family));
         }
+        // Before the fallbacks: an installed font of a fallback's name may hold an emoji as an
+        // outline, as Linux's DejaVu Sans holds U+1F600, and that draws in the canvas's white.
+        if color {
+            families.push("emoji".to_owned());
+        }
         if let Some(fallbacks) = &self.descriptor.fallbacks {
             families.extend(
                 fallbacks
@@ -470,16 +475,9 @@ impl CanvasFont {
                     .map(|family| quote_family(family)),
             );
         }
-        families.push(
-            if color {
-                "emoji"
-            } else if self.monospace {
-                "monospace"
-            } else {
-                "sans-serif"
-            }
-            .to_owned(),
-        );
+        if !color {
+            families.push(if self.monospace { "monospace" } else { "sans-serif" }.to_owned());
+        }
         Ok(format!(
             "{style} {} {font_size}px {}",
             self.descriptor.weight.0,
