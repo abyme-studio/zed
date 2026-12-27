@@ -92,6 +92,9 @@ pub(crate) struct WebWindowInner {
     pub(crate) is_composing: Cell<bool>,
     /// Whether the last composition ended with no text, and none began since.
     pub(crate) composition_emptied: Cell<bool>,
+    /// Whether an input method wrote text since the last press, with no
+    /// composition: Safari's Korean does, and goes on with its last syllable.
+    pub(crate) input_method_wrote: Cell<bool>,
     /// The `code` of each key held down that the input method used: its
     /// keyup goes nowhere either.
     pub(crate) taken_keys: RefCell<Vec<String>>,
@@ -253,6 +256,7 @@ impl WebWindow {
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
             composition_emptied: Cell::new(false),
+            input_method_wrote: Cell::new(false),
             taken_keys: RefCell::default(),
             suppress_focus_status_events: Cell::new(false),
             gesture_start_visual_viewport_height: Cell::new(0.0),

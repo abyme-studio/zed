@@ -303,6 +303,7 @@ impl WebWindowInner {
             );
             let time = js_sys::Date::now();
 
+            this.press_ends_word();
             this.pressed_button.set(Some(button));
             let mut click_count = this.click_state.borrow_mut().register_click(position, time);
             if button == MouseButton::Right && event.button() == 0 {
@@ -326,6 +327,23 @@ impl WebWindowInner {
 
             this.ime_mirror.focus();
         })
+    }
+
+    /// Ends the word an input method is making before a press is heard, as a
+    /// press in the browser's own text does. The canvas is no text to it:
+    /// Safari goes on with a Japanese word or a Korean syllable, and the next
+    /// letter would write the word again where the press put the caret.
+    fn press_ends_word(self: &Rc<Self>) {
+        if !self.input_method_wrote.take() && !self.is_composing.get() {
+            return;
+        }
+        // The browser ends its composition as the field loses the focus.
+        self.focus_ime_mirror();
+        if self.is_composing.take() {
+            self.with_input_handler(|handler| handler.unmark_text());
+            self.ime_mirror.adopt_element_state();
+            self.schedule_ime_mirror_sync();
+        }
     }
 
     fn pointer_targets_text_input(&self, position: Point<Pixels>) -> bool {
@@ -954,6 +972,7 @@ impl WebWindowInner {
             }
 
             this.composition_emptied.set(false);
+            this.input_method_wrote.set(!this.touch_input);
             this.ime_mirror.adopt_element_state();
         })
     }
