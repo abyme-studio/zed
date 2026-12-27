@@ -1187,6 +1187,7 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_input("compositionstart", move |_event: JsValue| {
             this.is_composing.set(true);
+            this.composition_emptied.set(false);
             this.place_ime_mirror();
         })
     }
@@ -1197,6 +1198,7 @@ impl WebWindowInner {
             let event: web_sys::CompositionEvent = event.unchecked_into();
             let data = event.data().unwrap_or_default();
             this.is_composing.set(true);
+            this.composition_emptied.set(false);
             this.with_input_handler(|handler| {
                 handler.replace_and_mark_text_in_range(None, &data, None);
             });
@@ -1210,13 +1212,20 @@ impl WebWindowInner {
             let event: web_sys::CompositionEvent = event.unchecked_into();
             let data = event.data().unwrap_or_default();
             this.is_composing.set(false);
+            let emptied = this.composition_emptied.take();
             this.with_input_handler(|handler| {
                 // Only commit the final text when a marked range still
                 // exists. When a caret move ended the composition, the
                 // editor has already unmarked (keeping the composed text as
                 // committed content); inserting `data` at the selection
                 // would duplicate the word at the new caret position.
+                // WebKitGTK ends a composition twice when the input method
+                // takes its text away before it gives the word: once empty,
+                // then with the word, which nothing marks any more.
                 if handler.marked_text_range().is_some() {
+                    handler.replace_text_in_range(None, &data);
+                    this.composition_emptied.set(data.is_empty());
+                } else if emptied && !data.is_empty() {
                     handler.replace_text_in_range(None, &data);
                 }
                 handler.unmark_text();

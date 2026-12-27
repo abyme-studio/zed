@@ -90,8 +90,10 @@ pub(crate) struct WebWindowInner {
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
-    /// The `code` of each key held down that the input method used, outside a
-    /// composition: its keyup goes nowhere either.
+    /// Whether the last composition ended with no text, and none began since.
+    pub(crate) composition_emptied: Cell<bool>,
+    /// The `code` of each key held down that the input method used: its
+    /// keyup goes nowhere either.
     pub(crate) taken_keys: RefCell<Vec<String>>,
     /// Set while `show_virtual_keyboard` blur/focus-cycles the hidden input.
     /// The cycle is a keyboard-visibility hint, not a real activity change;
@@ -250,6 +252,7 @@ impl WebWindow {
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
+            composition_emptied: Cell::new(false),
             taken_keys: RefCell::default(),
             suppress_focus_status_events: Cell::new(false),
             gesture_start_visual_viewport_height: Cell::new(0.0),
