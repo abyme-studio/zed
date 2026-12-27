@@ -761,6 +761,10 @@ impl WebWindowInner {
                 return;
             }
 
+            if this.input_method_took(&event) {
+                return;
+            }
+
             let is_held = event.repeat();
             let key_char = compute_key_char(&event, &key, &modifiers);
 
@@ -819,6 +823,29 @@ impl WebWindowInner {
         })
     }
 
+    /// Whether the input method has used this keydown, outside a composition.
+    /// Browsers mark such a key with `keyCode` 229, its `key` still the key
+    /// pressed. WebKit ends a composition before the keydown that accepted it
+    /// (Enter, Space, Escape, a candidate's number), and Chrome sends the
+    /// keydown that begins one before `compositionstart`: `isComposing` is
+    /// false for both, though the key's effect is the composition's. Its text,
+    /// if any, comes by the composition or `input` events, so the key must
+    /// neither act nor type, and its keyup is left out with it.
+    fn input_method_took(&self, event: &web_sys::KeyboardEvent) -> bool {
+        const PROCESSED_BY_INPUT_METHOD: u32 = 229;
+        let mut taken_keys = self.taken_keys.borrow_mut();
+        // A keyup that never came, as when the window was left, says nothing
+        // about this press.
+        take(&mut taken_keys, &event.code());
+        let took = event.key_code() == PROCESSED_BY_INPUT_METHOD
+            && !self.is_composing.get()
+            && !event.is_composing();
+        if took {
+            taken_keys.push(event.code());
+        }
+        took
+    }
+
     fn register_key_up(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen_input("keyup", move |event: JsValue| {
@@ -837,6 +864,10 @@ impl WebWindowInner {
             let key = dom_key_to_gpui_key(&event);
 
             if is_modifier_only_key(&key) {
+                return;
+            }
+
+            if take(&mut this.taken_keys.borrow_mut(), &event.code()) {
                 return;
             }
 
@@ -1213,6 +1244,13 @@ impl WebWindowInner {
             );
         })
     }
+}
+
+/// Takes `code` out of `codes`, and says whether it was there.
+fn take(codes: &mut Vec<String>, code: &str) -> bool {
+    let count = codes.len();
+    codes.retain(|taken| taken != code);
+    codes.len() != count
 }
 
 fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
