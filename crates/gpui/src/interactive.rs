@@ -2,6 +2,7 @@ use crate::{
     BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
     Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
 };
+use scheduler::Instant;
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
 
@@ -200,6 +201,10 @@ pub struct TouchEvent {
     /// deliveries. GPUI's recognizer reads only the event itself, one sample
     /// a delivery, so a fling's speed is the same with or without them.
     pub coalesced: Vec<TouchSample>,
+    /// When the platform read this touch; `None` where it does not say, and
+    /// the delivery's own time stands for it. Touches that waited behind a long
+    /// frame arrive in one instant, and only this says how fast they moved.
+    pub time: Option<Instant>,
 }
 
 impl Sealed for TouchEvent {}

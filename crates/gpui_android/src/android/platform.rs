@@ -202,9 +202,9 @@ impl AndroidPlatformState {
                     window.surface_resized();
                 }
             }
-            Told::Touch { id, pointer, phase, tool, major, minor, samples } => {
+            Told::Touch { id, pointer, phase, tool, major, minor, read, samples } => {
                 if let Some(window) = self.by_id(id) {
-                    input::touch(&window, pointer, phase, &samples, scale, input::Contact::of(tool, major, minor));
+                    input::touch(&window, pointer, phase, &samples, read, scale, input::Contact::of(tool, major, minor));
                 }
             }
             Told::Hover { id, tool, exit, meta, sample } => {

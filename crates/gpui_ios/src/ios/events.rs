@@ -1,11 +1,13 @@
 //! Conversion from UIKit events to GPUI input events.
 
+use std::time::{Duration, Instant};
+
 use gpui::{
     BackGestureEvent, BackGesturePhase, Modifiers, MouseExitEvent, MouseMoveEvent, Pixels,
     PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
 };
 use objc2_core_foundation::CGPoint;
-use objc2_foundation::NSObjectProtocol;
+use objc2_foundation::{NSObjectProtocol, NSProcessInfo};
 use objc2_ui_kit::{
     UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
     UIEvent, UIHoverGestureRecognizer, UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
@@ -180,6 +182,12 @@ pub fn touch_samples(touch: &UITouch, event: Option<&UIEvent>, view: &UIView) ->
             tilt: touch_tilt(&sample, view),
         })
         .collect()
+}
+
+/// When UIKit read `touch`: its `timestamp` is in seconds of the system's uptime.
+pub fn touch_read_at(touch: &UITouch) -> Option<Instant> {
+    let waited = NSProcessInfo::processInfo().systemUptime() - touch.timestamp();
+    Instant::now().checked_sub(Duration::try_from_secs_f64(waited.max(0.0)).ok()?)
 }
 
 pub fn touch_force(touch: &UITouch) -> Option<f32> {

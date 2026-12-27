@@ -683,6 +683,10 @@ impl TouchGestureRecognizer {
         event: &TouchEvent,
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+        // How fast a finger moves is read by when the platform read it, not by
+        // when it came here: `now` is one instant for all that waited behind a
+        // long frame.
+        let read = event.time.map_or(now, |time| time.min(now));
         let mut recognized = SmallVec::new();
         match event.phase {
             TouchPhase::Started => {
@@ -700,7 +704,7 @@ impl TouchGestureRecognizer {
                     recognized.extend(gestures);
                 } else if matches!(self.state, TouchGestureState::Idle) {
                     let mut velocity_tracker = VelocityTracker::default();
-                    velocity_tracker.push(now, event.position);
+                    velocity_tracker.push(read, event.position);
                     let touch = ActiveTouch {
                         id: event.id,
                         start_position: event.position,
@@ -775,7 +779,7 @@ impl TouchGestureRecognizer {
                     long_press_offered,
                     touch_drag_offered,
                 } if touch.id == event.id => {
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(read, event.position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
@@ -827,7 +831,7 @@ impl TouchGestureRecognizer {
                     if raw_delta != Point::default() {
                         touch.last_movement = raw_delta;
                     }
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(read, event.position);
                     touch.last_position = event.position;
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
@@ -944,7 +948,7 @@ impl TouchGestureRecognizer {
                             .velocity_tracker
                             .latest_sample_time()
                             .is_none_or(|latest| {
-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
+                                read.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
                             });
                     let mut velocity = if finger_stopped {
                         Point::default()
@@ -1260,7 +1264,10 @@ struct VelocityTracker {
 }
 
 impl VelocityTracker {
+    /// `time` never goes back of the last sample's: a platform's clock read into
+    /// an [`Instant`] can be a millisecond off from one touch to the next.
     fn push(&mut self, time: Instant, position: Point<Pixels>) {
+        let time = self.latest_sample_time().map_or(time, |latest| time.max(latest));
         self.samples.push_back((time, position));
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
@@ -2521,6 +2528,75 @@ mod tests {
         steps
     }
 
+    /// Where a drag of `step` pixels each 16 ms ends after its fling, its lift
+    /// `rest` after the last move. With `held`, the touches wait behind a long
+    /// frame and all arrive in one instant, each with the time it was read.
+    fn dragged_and_let_go(step: f32, rest: Duration, held: bool) -> f32 {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let touch = TouchId(1);
+        let start = Instant::now();
+        let last = start + Duration::from_millis(10 * 16);
+        let delivered = last + rest + Duration::from_millis(200);
+        let mut travel = 0.;
+        let mut send = |phase, y: f32, read: Instant| {
+            let event = TouchEvent {
+                time: held.then_some(read),
+                ..touch_event(touch, phase, 100., y)
+            };
+            for gesture in recognizer.handle_event_at(&event, if held { delivered } else { read }) {
+                if let RecognizedTouchGesture::Scroll(scroll) = gesture {
+                    travel += f32::from(scroll.delta.pixel_delta(px(16.)).y);
+                }
+            }
+        };
+        send(TouchPhase::Started, 100., start);
+        for move_ in 1..=10 {
+            let read = start + Duration::from_millis(move_ * 16);
+            send(TouchPhase::Moved, 100. + move_ as f32 * step, read);
+        }
+        send(TouchPhase::Ended, 100. + 10. * step, last + rest);
+        let mut now = if held { delivered } else { last + rest };
+        while recognizer.has_momentum() {
+            now += Duration::from_millis(16);
+            if let Some(RecognizedTouchGesture::Scroll(scroll)) = recognizer.tick_momentum_at(now) {
+                travel += f32::from(scroll.delta.pixel_delta(px(16.)).y);
+            }
+        }
+        travel
+    }
+
+    #[test]
+    fn moves_of_one_time_or_an_earlier_one_have_a_speed_that_is_a_number() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let speed = |times: &[u64]| {
+            let mut tracker = VelocityTracker::default();
+            for (step, ms) in times.iter().enumerate() {
+                tracker.push(at(*ms), point(px(0.), px(step as f32 * 10.)));
+            }
+            tracker.velocity().y
+        };
+        assert_eq!(speed(&[5, 5]), 0.);
+        assert_eq!(speed(&[5, 5, 5, 5]), 0.);
+        for times in [&[0, 10, 10, 20][..], &[0, 10, 9, 20], &[0, 0, 0, 20]] {
+            let speed = speed(times);
+            assert!(speed.is_finite() && (0. ..=4000.).contains(&speed), "{times:?}: {speed}");
+        }
+    }
+
+    #[test]
+    fn touches_held_behind_a_long_frame_fling_as_fast_as_the_finger_moved() {
+        let soon = Duration::from_millis(8);
+        for step in [2., 6., 20.] {
+            let on_time = dragged_and_let_go(step, soon, false);
+            let held = dragged_and_let_go(step, soon, true);
+            assert!((held - on_time).abs() < 1., "a step of {step}: {held} held, {on_time} on time");
+        }
+        // A finger that rested before it lifted flings nothing.
+        let rested = dragged_and_let_go(20., Duration::from_millis(100), true);
+        assert!((rested - 200.).abs() < 1., "{rested}");
+    }
+
     #[test]
     fn a_second_finger_starts_a_pinch_and_a_scroll_at_the_centre() {
         let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
@@ -2773,6 +2849,7 @@ mod tests {
             force: None,
             tilt: None,
             coalesced: Vec::new(),
+            time: None,
         }
     }
 }

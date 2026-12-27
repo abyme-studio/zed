@@ -1,6 +1,8 @@
 //! A `MotionEvent`'s samples as GPUI's touches and scrolls, apart from the platform so it is tested
 //! on any machine (`android/input.rs` sends them).
 
+use std::time::Instant;
+
 use gpui::{PenTilt, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId, TouchPhase, TouchSample, px};
 
 fn position(x: f32, y: f32, scale: f32) -> Point<gpui::Pixels> {
@@ -38,8 +40,8 @@ impl Sample {
 }
 
 /// The touch GPUI hears for a pointer's `samples` (oldest first, the event's own last): the last is
-/// the event, and all of them its coalesced samples when there is more than one.
-pub fn touch_event(id: i32, phase: TouchPhase, samples: &[Sample], scale: f32) -> Option<TouchEvent> {
+/// the event, `read` its time, and all of them its coalesced samples when there is more than one.
+pub fn touch_event(id: i32, phase: TouchPhase, samples: &[Sample], read: Instant, scale: f32) -> Option<TouchEvent> {
     let last = *samples.last()?;
     let coalesced = if samples.len() > 1 {
         samples
@@ -57,6 +59,7 @@ pub fn touch_event(id: i32, phase: TouchPhase, samples: &[Sample], scale: f32) -
         force: last.force(),
         tilt: last.tilt(),
         coalesced,
+        time: Some(read),
     })
 }
 
@@ -84,18 +87,20 @@ mod tests {
 
     #[test]
     fn a_move_with_history_carries_every_sample_and_is_its_last() {
-        let event = touch_event(3, TouchPhase::Moved, &[at(10.0, 20.0), at(12.0, 24.0), at(16.0, 30.0)], 2.0).unwrap();
+        let read = Instant::now();
+        let event = touch_event(3, TouchPhase::Moved, &[at(10.0, 20.0), at(12.0, 24.0), at(16.0, 30.0)], read, 2.0).unwrap();
         assert_eq!(event.position, Point { x: px(8.0), y: px(15.0) });
         let places: Vec<_> = event.coalesced.iter().map(|s| s.position).collect();
         assert_eq!(places, [Point { x: px(5.0), y: px(10.0) }, Point { x: px(6.0), y: px(12.0) }, Point { x: px(8.0), y: px(15.0) }]);
         assert_eq!(event.force, Some(0.5));
+        assert_eq!(event.time, Some(read));
     }
 
     #[test]
     fn one_sample_has_no_coalesced_ones() {
-        let event = touch_event(0, TouchPhase::Started, &[at(1.0, 1.0)], 1.0).unwrap();
+        let event = touch_event(0, TouchPhase::Started, &[at(1.0, 1.0)], Instant::now(), 1.0).unwrap();
         assert!(event.coalesced.is_empty());
-        assert!(touch_event(0, TouchPhase::Moved, &[], 1.0).is_none());
+        assert!(touch_event(0, TouchPhase::Moved, &[], Instant::now(), 1.0).is_none());
     }
 
     #[test]

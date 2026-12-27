@@ -3,6 +3,8 @@
 //! scrolls, and keys as key down and up with the characters the view read from Android's
 //! `KeyEvent`.
 
+use std::time::Instant;
+
 use gpui::{
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseExitEvent, MouseMoveEvent, PlatformInput,
     Point, TouchPhase, px,
@@ -100,8 +102,8 @@ impl Contact {
     }
 }
 
-pub(crate) fn touch(window: &AndroidWindowState, id: i32, phase: TouchPhase, samples: &[Sample], scale: f32, contact: Contact) {
-    let Some(event) = touch_event(id, phase, samples, scale) else { return };
+pub(crate) fn touch(window: &AndroidWindowState, id: i32, phase: TouchPhase, samples: &[Sample], read: Instant, scale: f32, contact: Contact) {
+    let Some(event) = touch_event(id, phase, samples, read, scale) else { return };
     window.mouse_position.set(event.position);
     window.pointer.set(Some(gpui::PointerInfo {
         kind: contact.kind,

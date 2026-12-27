@@ -14,7 +14,7 @@
 
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Edges, TouchPhase, WindowInsets, px};
 pub use ndk::native_window::NativeWindow;
@@ -27,7 +27,7 @@ pub(crate) enum Told {
     Resized(u64),
     /// A pointer of a touch, with `MotionEvent`'s tool type and the contact's axes in device pixels,
     /// and its samples since the last delivery, oldest first, the event's own last.
-    Touch { id: u64, pointer: i32, phase: TouchPhase, tool: i32, major: f32, minor: f32, samples: Vec<Sample> },
+    Touch { id: u64, pointer: i32, phase: TouchPhase, tool: i32, major: f32, minor: f32, read: Instant, samples: Vec<Sample> },
     /// A pen or mouse above the view with no button down (`onHoverEvent`): `exit` once it leaves.
     Hover { id: u64, tool: i32, exit: bool, meta: u32, sample: Sample },
     /// A wheel or a trackpad's scroll (`onGenericMotionEvent`'s `ACTION_SCROLL`), in lines:
@@ -184,12 +184,17 @@ pub use super::input::Sample;
 
 /// A pointer of a touch on window `id` (`AbymeView.onTouchEvent`): `MotionEvent`'s tool type, the
 /// contact's axes in device pixels, and its samples since the last delivery, oldest first and the
-/// event's own last (`getHistorical*`), at least one.
-pub fn touch(id: u64, pointer: i32, phase: TouchPhase, tool: i32, major: f32, minor: f32, samples: Vec<Sample>) {
+/// event's own last (`getHistorical*`), at least one. `age` is how long ago Android read it
+/// (`SystemClock.uptimeMillis` less the event's `eventTime`): a fling's speed is by that time, since
+/// what waited behind a long frame is all heard in one instant.
+#[allow(clippy::too_many_arguments)]
+pub fn touch(id: u64, pointer: i32, phase: TouchPhase, tool: i32, major: f32, minor: f32, age: Duration, samples: Vec<Sample>) {
     if samples.is_empty() {
         return;
     }
-    tell(Told::Touch { id, pointer, phase, tool, major, minor, samples });
+    let now = Instant::now();
+    let read = now.checked_sub(age).unwrap_or(now);
+    tell(Told::Touch { id, pointer, phase, tool, major, minor, read, samples });
 }
 
 /// A pen or mouse hovering window `id` with no button down (`onHoverEvent`), `exit` once it left.

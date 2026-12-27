@@ -1,4 +1,4 @@
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
@@ -8,10 +8,18 @@ use gpui::{
     TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
+use web_time::Instant;
 
 use crate::ime_mirror::ImeMirror;
 use crate::typed_edit::TypedEdit;
 use crate::window::WebWindowInner;
+
+/// When the browser read a pointer event, on [`Instant`]'s clock: its
+/// `timeStamp`, which like `performance.now()` counts from the time origin.
+fn read_at(event: &web_sys::PointerEvent) -> Option<Instant> {
+    let waited = web_sys::window()?.performance()?.now() - event.time_stamp();
+    Instant::now().checked_sub(Duration::try_from_secs_f64(waited.max(0.) / 1000.).ok()?)
+}
 
 pub struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
@@ -278,6 +286,7 @@ impl WebWindowInner {
                     force: None,
                     tilt: None,
                     coalesced: Vec::new(),
+                    time: read_at(&event),
                 }));
                 // Keyboard and IME focus intentionally do not change here:
                 // whether this touch is a tap or a pan is only known at
@@ -361,6 +370,7 @@ impl WebWindowInner {
                     force: None,
                     tilt: None,
                     coalesced: Vec::new(),
+                    time: read_at(&event),
                 }));
 
                 // A keyboard opening or closing mid-gesture reflows the
@@ -484,6 +494,7 @@ impl WebWindowInner {
                     force: None,
                     tilt: None,
                     coalesced: Vec::new(),
+                    time: read_at(&event),
                 }));
             } else {
                 this.pressed_button.set(None);
@@ -616,6 +627,7 @@ impl WebWindowInner {
                     force: None,
                     tilt: None,
                     coalesced: Vec::new(),
+                    time: read_at(&event),
                 }));
                 return;
             }

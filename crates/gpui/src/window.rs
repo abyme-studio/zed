@@ -12143,6 +12143,7 @@ mod tests {
                         force: None,
                         tilt: None,
                         coalesced: Vec::new(),
+                        time: None,
                     }
                     .to_platform_input(),
                     cx,

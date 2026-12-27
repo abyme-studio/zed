@@ -556,9 +556,8 @@ impl IosWindowState {
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
     pub fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
-        // GPUI timestamps delivery itself. Replaying UIKit's coalesced samples as
-        // events would make them appear simultaneous and distort fling velocity:
-        // they ride on the one event, as `coalesced`, for a listener that draws.
+        // UIKit's coalesced samples ride on the one event, as `coalesced`, for a
+        // listener that draws; the recognizer reads one sample a delivery.
         let id = touch_id(touch);
         self.handle_touch_sample(touch, event, id);
     }
@@ -576,6 +575,7 @@ impl IosWindowState {
             force: touch_force(touch),
             tilt: touch_tilt(touch, &self.view),
             coalesced: touch_samples(touch, ui_event, &self.view),
+            time: touch_read_at(touch),
         };
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
