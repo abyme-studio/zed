@@ -2,7 +2,7 @@
 //! equivalent first, and it must not reach that view's input context, which would write an arrow
 //! key's own character into the other view's text. Nor must a Cmd key while a word is composed: the
 //! input method would keep it from the app. One press of cmd-=, which AppKit offers twice, is heard
-//! once. AppKit makes a window on the main thread alone,
+//! once. Option-Return reaches the input context before the page, Return after it. AppKit makes a window on the main thread alone,
 //! so this test has no harness. The window is never shown.
 
 #[cfg(target_os = "macos")]
@@ -38,6 +38,8 @@ fn main() {
 
     static HEARD: AtomicUsize = AtomicUsize::new(0);
     static ASKED: AtomicUsize = AtomicUsize::new(0);
+    /// How often the input context had been asked as the page heard its last key.
+    static ASKED_BEFORE: AtomicUsize = AtomicUsize::new(0);
 
     static COMPOSING: AtomicBool = AtomicBool::new(false);
 
@@ -101,6 +103,11 @@ fn main() {
             None
         }
 
+        // As a field a person types in; a terminal's keeps every key its own.
+        fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, _: &mut App) -> bool {
+            true
+        }
+
         fn character_index_for_point(
             &mut self,
             _: Point<Pixels>,
@@ -122,9 +129,10 @@ fn main() {
                     let keys: &[&str] = if event.keystroke.modifiers.platform {
                         &["k", "=", "+"]
                     } else {
-                        &["left"]
+                        &["left", "enter"]
                     };
                     assert!(keys.contains(&event.keystroke.key.as_str()));
+                    ASKED_BEFORE.store(ASKED.load(SeqCst), SeqCst);
                     HEARD.fetch_add(1, SeqCst);
                 })
                 .size_full()
@@ -276,10 +284,27 @@ fn main() {
                     let _: () = msg_send![view, keyDown: event(equal, time.get())];
                     assert_eq!(HEARD.load(SeqCst), heard, "GPUI hears each press once");
                 }
+
+                // Nothing is marked: Korean writes the syllable it makes as text.
+                let enter = NSString::from_str("\r");
+                for (modifiers, first) in [(1usize << 19, true), (0, false), (1 << 17, false)] {
+                    HEARD.store(0, SeqCst);
+                    ASKED.store(0, SeqCst);
+                    time.set(time.get() + 1.);
+                    let _: () =
+                        msg_send![view, keyDown: event((&*enter, modifiers, 36), time.get())];
+                    assert_eq!(HEARD.load(SeqCst), 1, "GPUI hears the key once");
+                    assert_eq!(
+                        ASKED_BEFORE.load(SeqCst) > 0,
+                        first,
+                        "Option-Return alone is the input method's first"
+                    );
+                }
             }
             println!("a key another view has stays out of the input context ... ok");
             println!("a Cmd key in a composed word stays out of it too ... ok");
             println!("a press of cmd-= offered twice is heard once ... ok");
+            println!("Option-Return is the input method's before the page's ... ok");
             std::process::exit(0);
         })
         .detach();

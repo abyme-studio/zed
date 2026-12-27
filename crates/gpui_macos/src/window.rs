@@ -3224,8 +3224,19 @@ extern "C" fn handle_key_event(
                 })
                 .unwrap_or(false);
 
+            // Option-Return too, in a field that takes text: Korean opens its list of Hanja with it, for
+            // a syllable it has written as text and not marked. An input method with no use for it
+            // gives it back as a command, as an arrow.
+            let is_conversion_key = key_down_event.keystroke.key == "enter"
+                && key_down_event.keystroke.modifiers == Modifiers::alt()
+                && with_input_handler(this, |input_handler| {
+                    input_handler.query_prefers_ime_for_printable_keys()
+                })
+                .unwrap_or(false);
+
             if (is_composing && !key_down_event.keystroke.modifiers.platform)
                 || is_ime_printable_key
+                || is_conversion_key
                 || (key_down_event.keystroke.key_char.is_none()
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
