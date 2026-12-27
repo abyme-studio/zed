@@ -1,11 +1,11 @@
 use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use gpui::{
-    Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
-    Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
-    TouchPhase, point, px,
+    Bounds, Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult,
+    GestureTuning, Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchEvent, TouchId, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
@@ -823,23 +823,23 @@ impl WebWindowInner {
         })
     }
 
-    /// Whether the input method has used this keydown, outside a composition.
-    /// Browsers mark such a key with `keyCode` 229, its `key` still the key
-    /// pressed. WebKit ends a composition before the keydown that accepted it
-    /// (Enter, Space, Escape, a candidate's number), and Chrome sends the
-    /// keydown that begins one before `compositionstart`: `isComposing` is
-    /// false for both, though the key's effect is the composition's. Its text,
-    /// if any, comes by the composition or `input` events, so the key must
-    /// neither act nor type, and its keyup is left out with it.
+    /// Whether the input method has used this keydown. Browsers mark such a
+    /// key with `keyCode` 229, its `key` still the key pressed, whether
+    /// `isComposing` is true (Chrome's Enter that accepts a word) or false:
+    /// WebKit ends a composition before the keydown that accepted it (Enter,
+    /// Space, Escape, a candidate's number), and Chrome sends the keydown that
+    /// begins one before `compositionstart`. Its text, if any, comes by the
+    /// composition or `input` events, so the key must neither act nor type,
+    /// and its keyup is left out with it. An input method that takes the word
+    /// and hands the key on (Korean's Enter) sends it again after its keyup,
+    /// with a `keyCode` of its own.
     fn input_method_took(&self, event: &web_sys::KeyboardEvent) -> bool {
         const PROCESSED_BY_INPUT_METHOD: u32 = 229;
         let mut taken_keys = self.taken_keys.borrow_mut();
         // A keyup that never came, as when the window was left, says nothing
         // about this press.
         take(&mut taken_keys, &event.code());
-        let took = event.key_code() == PROCESSED_BY_INPUT_METHOD
-            && !self.is_composing.get()
-            && !event.is_composing();
+        let took = event.key_code() == PROCESSED_BY_INPUT_METHOD;
         if took {
             taken_keys.push(event.code());
         }
@@ -1157,10 +1157,37 @@ impl WebWindowInner {
         })
     }
 
+    /// Puts the mirror at the start of the word being composed, else at the
+    /// caret: the input method opens its list of candidates there.
+    fn place_ime_mirror(&self) {
+        let bounds = self
+            .with_input_handler(|handler| handler.ime_candidate_bounds())
+            .flatten();
+        if let Some(bounds) = bounds {
+            self.move_ime_mirror(bounds);
+        }
+    }
+
+    /// Moves the mirror to `caret`, in the canvas's CSS pixels. Never on a
+    /// touch device: its keyboard shows the candidates itself, and the
+    /// browser pans the page to a field that moves under it.
+    pub(crate) fn move_ime_mirror(&self, caret: Bounds<Pixels>) {
+        if self.touch_input {
+            return;
+        }
+        let canvas = self.canvas.get_bounding_client_rect();
+        self.ime_mirror.move_to(
+            canvas.left() + f64::from(f32::from(caret.origin.x)),
+            canvas.top() + f64::from(f32::from(caret.origin.y)),
+            f64::from(f32::from(caret.size.height)),
+        );
+    }
+
     fn register_composition_start(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen_input("compositionstart", move |_event: JsValue| {
             this.is_composing.set(true);
+            this.place_ime_mirror();
         })
     }
 
@@ -1173,6 +1200,7 @@ impl WebWindowInner {
             this.with_input_handler(|handler| {
                 handler.replace_and_mark_text_in_range(None, &data, None);
             });
+            this.place_ime_mirror();
         })
     }
 
