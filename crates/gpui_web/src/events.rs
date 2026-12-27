@@ -953,6 +953,7 @@ impl WebWindowInner {
                 return;
             }
 
+            this.composition_emptied.set(false);
             this.ime_mirror.adopt_element_state();
         })
     }
@@ -1198,8 +1199,11 @@ impl WebWindowInner {
             let event: web_sys::CompositionEvent = event.unchecked_into();
             let data = event.data().unwrap_or_default();
             this.is_composing.set(true);
-            this.composition_emptied.set(false);
             this.with_input_handler(|handler| {
+                // An empty update unmarks: its end then finds nothing marked.
+                let emptied = data.is_empty()
+                    && (this.composition_emptied.get() || handler.marked_text_range().is_some());
+                this.composition_emptied.set(emptied);
                 handler.replace_and_mark_text_in_range(None, &data, None);
             });
             this.place_ime_mirror();
@@ -1225,7 +1229,9 @@ impl WebWindowInner {
                 if handler.marked_text_range().is_some() {
                     handler.replace_text_in_range(None, &data);
                     this.composition_emptied.set(data.is_empty());
-                } else if emptied && !data.is_empty() {
+                } else if emptied && data.is_empty() {
+                    this.composition_emptied.set(true);
+                } else if emptied {
                     handler.replace_text_in_range(None, &data);
                 }
                 handler.unmark_text();
