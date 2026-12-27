@@ -112,13 +112,17 @@ impl ImeMirror {
         // The input method opens its list of candidates by the composed text's
         // own box in here. One line per paragraph, no insets and next to no
         // width: all of that text is where the element stands (`move_to`).
+        // Drawn that narrow, not laid out so: a line that did not fit would
+        // scroll, and the list open as far left of the word as it scrolled.
+        // The mirrored text (`CONTEXT_CHARS` on each side) always fits.
         // A touch device's keyboard shows the candidates itself.
         if !touch_input {
             for (name, value) in [
                 ("white-space", "pre"),
                 ("padding", "0"),
                 ("border", "0"),
-                ("transform", "scaleX(0.01)"),
+                ("width", "40000px"),
+                ("transform", "scaleX(0.000025)"),
                 ("transform-origin", "0 0"),
             ] {
                 style.set_property(name, value).ok();
