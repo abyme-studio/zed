@@ -11,9 +11,9 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DevicePixels,
-    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
     SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
@@ -1157,7 +1157,9 @@ impl MacWindow {
                     patchVersion: 0,
                 })
                 .then(|| {
+                    let watched = weak_state.clone();
                     let weak_state = weak_state.clone();
+                    let executors = (foreground_executor.clone(), background_executor.clone());
                     let native_view = native_view_ptr.cast::<NSView>();
                     Rc::new(DisplayLinkFrames::new(
                         marker,
@@ -1172,6 +1174,12 @@ impl MacWindow {
                             if let Some(window_state) = weak_state.upgrade() {
                                 display_link_frame(&window_state);
                             }
+                        },
+                        move || {
+                            let (foreground, background) = &executors;
+                            foreground
+                                .spawn(draw_without_ticks(watched.clone(), background.clone()))
+                                .detach();
                         },
                     ))
                 });
@@ -3994,6 +4002,33 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     drop(lock);
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
+}
+
+/// Draws in place of the view's display link while that stands still.
+async fn draw_without_ticks(
+    window_state: Weak<Mutex<MacWindowState>>,
+    executor: BackgroundExecutor,
+) {
+    DisplayLinkFrames::stand_in(
+        || match &window_state.upgrade()?.lock().frame_source {
+            FrameSource::View(frames) => Some(frames.clone()),
+            FrameSource::DisplayLink(_) => None,
+        },
+        |pause| executor.timer(pause),
+        |frames| {
+            log::warn!("the window's display link stands still: drawing without it");
+            if let Some(window_state) = window_state.upgrade() {
+                let native_view = window_state.lock().native_view.cast::<NSView>();
+                rebuild_view_display_link(frames, native_view);
+            }
+        },
+        || {
+            if let Some(window_state) = window_state.upgrade() {
+                display_link_frame(&window_state);
+            }
+        },
+    )
+    .await
 }
 
 /// Draws immediately after a key press instead of waiting up to a full refresh
