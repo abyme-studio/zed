@@ -934,6 +934,14 @@ impl CosmicTextSystemState {
             cosmic_text::Hinting::Disabled,
         );
 
+        // cosmic-text lists the glyphs of a line read right to left from its right edge. A
+        // `LineLayout` has them from the left, whichever way they are read.
+        if line.rtl
+            && let Some(layout) = layout_lines.first_mut()
+        {
+            layout.glyphs.reverse();
+        }
+
         let Some(layout) = layout_lines.first() else {
             return LineLayout {
                 font_size,
@@ -1772,6 +1780,25 @@ mod tests {
         // Every segment contributes width, so the whole line is wider than its
         // leading paragraph alone.
         assert!(layout.width > layout_text(&text_system, "ab")?.width);
+        Ok(())
+    }
+
+    /// A line read right to left has its glyphs from the left too, and a point on it is the
+    /// character drawn there.
+    #[test]
+    fn layout_line_read_right_to_left_has_glyphs_from_the_left() -> Result<()> {
+        let text_system = text_system()?;
+        for text in ["\u{05d0}\u{05d1}\u{05d2} \u{05d3}\u{05d4}", "\u{05d0}\u{05d1} ab \u{05d2}"] {
+            let layout = layout_text(&text_system, text)?;
+            let xs = layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.position.x));
+            assert!(xs.is_sorted(), "{text:?}");
+            assert_eq!(layout.x_for_index(0), layout.width, "{text:?}");
+            assert_eq!(layout.closest_index_for_x(layout.width - gpui::px(1.)), 0, "{text:?}");
+            assert_eq!(layout.closest_index_for_x(gpui::px(1.)), text.len(), "{text:?}");
+        }
         Ok(())
     }
 
