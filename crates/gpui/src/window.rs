@@ -2013,7 +2013,10 @@ impl Window {
                         .filter(|_| !failed_presents.pausing.get())
                 }
             };
-            let present_is_due = move || failed_presents.allow(&needs_present);
+            let present_is_due = {
+                let needs_present = needs_present.clone();
+                move || failed_presents.allow(&needs_present)
+            };
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -2112,6 +2115,10 @@ impl Window {
                 {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
+                    // Nor a scene the platform wants shown again.
+                    if request_frame_options.require_presentation {
+                        needs_present.set(true);
+                    }
                     // Deferred by throttling or a hold: ask demand-driven platforms to retry.
                     handle
                         .update(&mut cx, |_, window, _| {
@@ -10443,6 +10450,33 @@ mod tests {
         assert!(
             test_window.frame_scheduled(),
             "a rendered scene awaiting presentation must wake the render loop"
+        );
+    }
+
+    #[gpui::test]
+    fn a_presentation_required_during_a_hold_comes_after_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let test_window = cx.test_window(window.into());
+        while test_window.frame_scheduled() {
+            test_window.simulate_scheduled_frame();
+        }
+        let draws = test_window.draw_count();
+
+        cx.update_window(window.into(), |_, window, _| window.hold_frames(true))
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        assert_eq!(test_window.draw_count(), draws, "the frames are held");
+
+        cx.update_window(window.into(), |_, window, _| window.hold_frames(false))
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.draw_count(),
+            draws + 1,
+            "the scene is shown again though nothing changed"
         );
     }
 
