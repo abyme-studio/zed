@@ -362,11 +362,12 @@ impl LineLayout {
     fn clusters(&self) -> Vec<Cluster> {
         let mut clusters: Vec<Cluster> = Vec::new();
         for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
-            if let Some(last) = clusters.last_mut() {
-                last.x.end = glyph.position.x;
-                if last.index == glyph.index {
-                    continue;
-                }
+            // A letter's marks are glyphs of its own cluster, drawn anywhere over it.
+            if let Some(last) = clusters.last_mut()
+                && last.index == glyph.index
+            {
+                last.x.start = last.x.start.min(glyph.position.x);
+                continue;
             }
             clusters.push(Cluster {
                 index: glyph.index,
@@ -374,6 +375,9 @@ impl LineLayout {
                 x: glyph.position.x..self.width,
                 right_to_left: false,
             });
+        }
+        for ix in 1..clusters.len() {
+            clusters[ix - 1].x.end = clusters[ix].x.start;
         }
         let mut order: Vec<usize> = (0..clusters.len()).collect();
         order.sort_unstable_by_key(|&ix| clusters[ix].index);
@@ -2038,6 +2042,25 @@ mod tests {
                 .compute_wrap_boundaries("a", px(10.), None, &mut WrapScratch::default())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_letter_read_right_to_left_keeps_its_place_with_marks_over_it() {
+        // Three letters of 10 px each, the first two of the text with a mark over their middle.
+        for glyphs in [
+            [(0., 8), (15., 4), (10., 4), (25., 0), (20., 0)],
+            [(0., 8), (10., 4), (15., 4), (20., 0), (25., 0)],
+        ] {
+            let mut layout = make_layout(glyphs.map(|(x, index)| glyph_at(x, index)).to_vec());
+            layout.width = px(30.);
+            layout.len = 12;
+            for (index, x) in [(0, 30.), (4, 20.), (8, 10.), (12, 0.)] {
+                assert_eq!(layout.x_for_index(index), px(x), "{index}");
+            }
+            for (x, index) in [(29., 0), (21., 4), (16., 4), (11., 8), (1., 12)] {
+                assert_eq!(layout.closest_index_for_x(px(x)), index, "{x}");
+            }
+        }
     }
 
     #[test]
