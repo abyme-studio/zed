@@ -99,19 +99,27 @@ struct FontMatchProperties {
     primary_family_name: SharedString,
     stretch: Stretch,
     style: Style,
+    /// The weight its letters are drawn and spaced at (`LoadedFont::weight`).
     weight: Weight,
+    /// The face's own. What it lacks is looked for at this one, since a font with no other weight is not found at `weight`.
+    face_weight: Weight,
     features: CosmicFontFeatures,
     fallback_chain: Arc<[(FontId, SharedString)]>,
 }
 
 impl FontMatchProperties {
-    fn attributes<'a>(&'a self, font_id: FontId, family_name: &'a str) -> Attrs<'a> {
+    fn attributes<'a>(
+        &'a self,
+        font_id: FontId,
+        family_name: &'a str,
+        weight: Weight,
+    ) -> Attrs<'a> {
         Attrs::new()
             .metadata(font_id.0)
             .family(Family::Name(family_name))
             .stretch(self.stretch)
             .style(self.style)
-            .weight(self.weight)
+            .weight(weight)
             .font_features(self.features.clone())
     }
 }
@@ -267,11 +275,7 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let metrics = self
-            .0
-            .read()
-            .loaded_font(font_id)
-            .metrics();
+        let metrics = self.0.read().loaded_font(font_id).metrics();
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -358,7 +362,10 @@ impl CosmicTextSystemState {
         if let Some(&id) = self.weighted_font_ids.get(&(font_id, weight.to_bits())) {
             return id;
         }
-        let coords: Arc<[i16]> = swash.variations().normalized_coords([(wght, weight)]).collect();
+        let coords: Arc<[i16]> = swash
+            .variations()
+            .normalized_coords([(wght, weight)])
+            .collect();
         let loaded = LoadedFont {
             font: Arc::clone(&base.font),
             features: base.features.clone(),
@@ -370,7 +377,8 @@ impl CosmicTextSystemState {
         };
         let id = FontId(self.loaded_fonts.len());
         self.loaded_fonts.push(loaded);
-        self.weighted_font_ids.insert((font_id, weight.to_bits()), id);
+        self.weighted_font_ids
+            .insert((font_id, weight.to_bits()), id);
         id
     }
 
@@ -411,6 +419,15 @@ impl CosmicTextSystemState {
         id
     }
 
+    /// The weight `font_id` is drawn at: the one asked for of a variable face, else the face's own.
+    fn drawn_weight(&self, font_id: FontId) -> Option<Weight> {
+        let loaded = self.loaded_font(font_id);
+        match loaded.weight {
+            Some(weight) => Some(Weight(weight.round() as u16)),
+            None => Some(self.font_system.db().face(loaded.font.id())?.weight),
+        }
+    }
+
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_font(font_id);
         let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
@@ -426,7 +443,8 @@ impl CosmicTextSystemState {
             primary_family_name: first_family.0.clone().into(),
             stretch: face.stretch,
             style: face.style,
-            weight: face.weight,
+            weight: self.drawn_weight(font_id).unwrap_or(face.weight),
+            face_weight: face.weight,
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
@@ -438,11 +456,13 @@ impl CosmicTextSystemState {
                 continue;
             };
             let primary_attributes =
-                properties.attributes(font_id, &properties.primary_family_name);
+                properties.attributes(font_id, &properties.primary_family_name, properties.weight);
             self.font_system.get_font_matches(&primary_attributes);
 
             for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
+                let weight = self.drawn_weight(*fallback_id).unwrap_or(properties.weight);
+                let fallback_attributes =
+                    properties.attributes(*fallback_id, fallback_name, weight);
                 self.font_system.get_font_matches(&fallback_attributes);
             }
         }
@@ -871,14 +891,30 @@ impl CosmicTextSystemState {
             };
 
             let primary_attrs = sized(
-                properties.attributes(run.font_id, &properties.primary_family_name),
+                properties.attributes(
+                    run.font_id,
+                    &properties.primary_family_name,
+                    properties.weight,
+                ),
+                run.font_size,
+            );
+            let lacking_attrs = sized(
+                properties.attributes(
+                    run.font_id,
+                    &properties.primary_family_name,
+                    properties.face_weight,
+                ),
                 run.font_size,
             );
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
                 .map(|(font_id, family_name)| {
-                    sized(properties.attributes(*font_id, family_name), run.font_size)
+                    let weight = self.drawn_weight(*font_id).unwrap_or(properties.weight);
+                    sized(
+                        properties.attributes(*font_id, family_name, weight),
+                        run.font_size,
+                    )
                 })
                 .collect();
 
@@ -910,6 +946,12 @@ impl CosmicTextSystemState {
                     Some(ix) => &fallback_attrs[ix],
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
+                if span.slot.is_none() && properties.weight != properties.face_weight {
+                    let covers = |ch| charmap_covers(&self.loaded_fonts, run.font_id, ch);
+                    for lacking in lacking_spans(text, span.start..span.end, &covers) {
+                        attrs_list.add_span(lacking, &lacking_attrs);
+                    }
+                }
             }
             offs = run_end;
         }
@@ -1301,6 +1343,31 @@ fn compute_run_spans(
     spans
 }
 
+/// The parts of `text[range]` whose graphemes begin with a letter the run's font lacks, neighbours joined.
+fn lacking_spans(
+    text: &str,
+    range: Range<usize>,
+    covers: &impl Fn(char) -> bool,
+) -> SmallVec<[Range<usize>; 4]> {
+    let mut spans = SmallVec::<[Range<usize>; 4]>::new();
+    for (ix, grapheme) in text[range.clone()].grapheme_indices(true) {
+        if grapheme
+            .chars()
+            .next()
+            .is_none_or(|ch| ch.is_ascii() || covers(ch))
+        {
+            continue;
+        }
+        let start = range.start + ix;
+        let end = start + grapheme.len();
+        match spans.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => spans.push(start..end),
+        }
+    }
+    spans
+}
+
 fn slot_font_id(
     slot: Option<usize>,
     primary: FontId,
@@ -1597,6 +1664,57 @@ mod tests {
         Ok(())
     }
 
+    const WEIGHTS: &[u8] = include_bytes!("../test_data/weights.ttf");
+    const REGULAR: &[u8] = include_bytes!("../test_data/regular.ttf");
+
+    /// How wide `text` is at 10 px in Weights, 500 of 1000 a letter at 400 and 600 at 700, with `fallbacks` after it.
+    fn weighed(
+        text: &str,
+        weight: f32,
+        fallbacks: Option<gpui::FontFallbacks>,
+    ) -> Result<LineLayout> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("Weights");
+        text_system.add_fonts(vec![Cow::Borrowed(WEIGHTS), Cow::Borrowed(REGULAR)])?;
+        let font_id = text_system.font_id(&Font {
+            weight: gpui::FontWeight(weight),
+            fallbacks,
+            ..gpui::font("Weights")
+        })?;
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+            letter_spacing: None,
+            font_size: None,
+        }];
+        Ok(text_system.layout_line(text, gpui::px(10.0), &runs))
+    }
+
+    #[test]
+    fn a_variable_font_is_spaced_at_the_weight_it_is_drawn_at() -> Result<()> {
+        for (weight, width) in [(400.0, 10.0), (550.0, 11.0), (700.0, 12.0), (900.0, 12.0)] {
+            assert_eq!(
+                weighed("am", weight, None)?.width,
+                gpui::px(width),
+                "at {weight}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_letter_a_bold_run_lacks_comes_from_a_font_with_no_bold() -> Result<()> {
+        // Named after it, and one the system has alone.
+        let named = gpui::FontFallbacks::from_fonts(vec!["Regular".into()]);
+        for fallbacks in [Some(named), None] {
+            let layout = weighed("aéa", 700.0, fallbacks)?;
+            assert_eq!(layout.width, gpui::px(20.0));
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            assert!(glyphs.clone().all(|glyph| glyph.id.0 != 0));
+            assert_eq!(glyphs.count(), 3);
+        }
+        Ok(())
+    }
+
     /// Mirrors the original crash: mixed-direction text reaching the shaper
     /// through `shape_text`, which only splits lines on `\n`.
     #[test]
@@ -1788,7 +1906,10 @@ mod tests {
     #[test]
     fn layout_line_read_right_to_left_has_glyphs_from_the_left() -> Result<()> {
         let text_system = text_system()?;
-        for text in ["\u{05d0}\u{05d1}\u{05d2} \u{05d3}\u{05d4}", "\u{05d0}\u{05d1} ab \u{05d2}"] {
+        for text in [
+            "\u{05d0}\u{05d1}\u{05d2} \u{05d3}\u{05d4}",
+            "\u{05d0}\u{05d1} ab \u{05d2}",
+        ] {
             let layout = layout_text(&text_system, text)?;
             let xs = layout
                 .runs
@@ -1796,8 +1917,16 @@ mod tests {
                 .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.position.x));
             assert!(xs.is_sorted(), "{text:?}");
             assert_eq!(layout.x_for_index(0), layout.width, "{text:?}");
-            assert_eq!(layout.closest_index_for_x(layout.width - gpui::px(1.)), 0, "{text:?}");
-            assert_eq!(layout.closest_index_for_x(gpui::px(1.)), text.len(), "{text:?}");
+            assert_eq!(
+                layout.closest_index_for_x(layout.width - gpui::px(1.)),
+                0,
+                "{text:?}"
+            );
+            assert_eq!(
+                layout.closest_index_for_x(gpui::px(1.)),
+                text.len(),
+                "{text:?}"
+            );
         }
         Ok(())
     }
