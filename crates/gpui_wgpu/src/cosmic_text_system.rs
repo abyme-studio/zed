@@ -17,6 +17,7 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
+    text::Codepoint as _,
     zeno::{Angle, Format, Transform, Vector},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -1355,10 +1356,19 @@ fn lacking_spans(
         return spans;
     }
     let drawn_by_none = |ch| matches!(ch, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+    // The shaper puts a letter and its mark together where the font has them as one.
+    let as_one = |grapheme: &str| {
+        let mut chars = grapheme.chars();
+        chars
+            .next()
+            .and_then(|first| chars.try_fold(first, |one, mark| char::compose(one, mark)))
+            .is_some_and(covers)
+    };
     for (ix, grapheme) in text[range.clone()].grapheme_indices(true) {
         if grapheme
             .chars()
             .all(|ch| ch.is_ascii() || drawn_by_none(ch) || covers(ch))
+            || as_one(grapheme)
         {
             continue;
         }
@@ -1701,6 +1711,9 @@ mod tests {
                 gpui::px(width),
                 "at {weight}"
             );
+            // Written apart, a letter and its mark that the font has as one alone.
+            let apart = weighed("c\u{0327}\u{00e7}", weight, None)?;
+            assert_eq!(apart.width, gpui::px(width), "at {weight}");
         }
         Ok(())
     }

@@ -33,5 +33,5 @@ def font(family, letters, width, variable):
     fb.save(Path(__file__).with_name(f"{family.lower()}.ttf"))
 
 
-font("Weights", {"a": "a", "m": "m"}, 500, True)
+font("Weights", {"a": "a", "m": "m", "ç": "ccedilla"}, 500, True)
 font("Regular", {"m": "m", "é": "eacute", "a": "a", "\u0301": "acute", "ك": "kaf", "ت": "teh", "ا": "alef", "ب": "beh"}, 800, False)
