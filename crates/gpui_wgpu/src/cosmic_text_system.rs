@@ -1343,18 +1343,22 @@ fn compute_run_spans(
     spans
 }
 
-/// The parts of `text[range]` whose graphemes begin with a letter the run's font lacks, neighbours joined.
+/// The parts of `text[range]` whose graphemes hold a letter or a mark the run's font lacks, neighbours joined. A joiner or a
+/// variation selector is drawn by none, so a font lacks nothing with it.
 fn lacking_spans(
     text: &str,
     range: Range<usize>,
     covers: &impl Fn(char) -> bool,
 ) -> SmallVec<[Range<usize>; 4]> {
     let mut spans = SmallVec::<[Range<usize>; 4]>::new();
+    if text[range.clone()].is_ascii() {
+        return spans;
+    }
+    let drawn_by_none = |ch| matches!(ch, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
     for (ix, grapheme) in text[range.clone()].grapheme_indices(true) {
         if grapheme
             .chars()
-            .next()
-            .is_none_or(|ch| ch.is_ascii() || covers(ch))
+            .all(|ch| ch.is_ascii() || drawn_by_none(ch) || covers(ch))
         {
             continue;
         }
@@ -1697,6 +1701,31 @@ mod tests {
                 gpui::px(width),
                 "at {weight}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_bold_run_lacks_is_found_and_spaced_as_in_a_regular_one() -> Result<()> {
+        // A mark on a letter it has, and a word of another script beside one of its own. The one font with them is found either way.
+        for (text, own) in [
+            ("a\u{0301}", ""),
+            ("am \u{0643}\u{062a}\u{0627}\u{0628}", "am "),
+        ] {
+            let lacking = |weight| -> Result<_> {
+                let layout = weighed(text, weight, None)?;
+                let glyphs = layout.runs.iter().flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .filter(|glyph| glyph.index >= own.len())
+                        .map(|glyph| (glyph.id, glyph.index))
+                });
+                let glyphs = glyphs.collect::<Vec<_>>();
+                assert!(glyphs.iter().all(|(id, _)| id.0 != 0), "{text} at {weight}");
+                Ok((glyphs, layout.width - weighed(own, weight, None)?.width))
+            };
+            let (regular, bold) = (lacking(400.0)?, lacking(700.0)?);
+            assert_eq!(bold, regular, "{text}");
         }
         Ok(())
     }

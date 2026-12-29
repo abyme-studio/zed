@@ -1,6 +1,6 @@
 """Writes weights.ttf and regular.ttf beside it, made-up fonts for cosmic_text_system.rs's tests: `python3 weights.py` (fontTools).
 Weights is one file for every weight from 400 to 700, its letters 500 wide at the one and 600 at the other. Regular has one weight
-and a letter Weights lacks, 800 wide."""
+and letters and a mark Weights lacks, each 800 wide."""
 from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
@@ -34,4 +34,4 @@ def font(family, letters, width, variable):
 
 
 font("Weights", {"a": "a", "m": "m"}, 500, True)
-font("Regular", {"m": "m", "é": "eacute"}, 800, False)
+font("Regular", {"m": "m", "é": "eacute", "a": "a", "\u0301": "acute", "ك": "kaf", "ت": "teh", "ا": "alef", "ب": "beh"}, 800, False)
