@@ -115,6 +115,9 @@ pub(crate) struct WebWindowInner {
     /// pans must leave them untouched, or scrolling over editable content
     /// flickers the keyboard and drags the caret around.
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
+    /// Whether the window was pressed or typed in: from then on it moves the
+    /// page's focus as its own content asks.
+    pub(crate) was_used: Cell<bool>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     raf_id: Cell<Option<i32>>,
@@ -208,6 +211,9 @@ impl WebWindow {
             .flatten()
             .is_some_and(|query| query.matches());
         let ime_mirror = ImeMirror::new(&document, &body, touch_input)?;
+        if !page_focus_is_elsewhere(&browser_window, &canvas, &ime_mirror) {
+            ime_mirror.focus();
+        }
         INPUT.with(|i| *i.borrow_mut() = Some(ime_mirror.event_target().clone()));
         let mut viewport = WebViewport::new(&document)?;
         viewport.update(&browser_window, &canvas)?;
@@ -261,6 +267,7 @@ impl WebWindow {
             suppress_focus_status_events: Cell::new(false),
             gesture_start_visual_viewport_height: Cell::new(0.0),
             touch_tap_candidate: Cell::new(None),
+            was_used: Cell::new(false),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             raf_id: Cell::new(None),
@@ -442,6 +449,14 @@ impl WebWindow {
 }
 
 impl WebWindowInner {
+    /// Whether a text input that gains GPUI's focus may take the page's. A
+    /// window that nobody has used yet leaves it to what has it: a page that
+    /// shows the window among its own content may have a reader typing.
+    fn may_take_focus(&self) -> bool {
+        self.was_used.get()
+            || !page_focus_is_elsewhere(&self.browser_window, &self.canvas, &self.ime_mirror)
+    }
+
     fn sample_viewport(&self) -> bool {
         match self
             .viewport
@@ -710,6 +725,57 @@ fn document_visibility(browser_window: &web_sys::Window) -> WindowVisibility {
     }
 }
 
+/// Whether something of the page around has the focus: an element beside the
+/// canvas, or one of a page that has this one in a frame. A page around of
+/// another origin cannot be asked, and counts as having it.
+fn page_focus_is_elsewhere(
+    browser_window: &web_sys::Window,
+    canvas: &web_sys::HtmlCanvasElement,
+    ime_mirror: &ImeMirror,
+) -> bool {
+    let Some(document) = browser_window.document() else {
+        return false;
+    };
+    let canvas: &web_sys::Element = canvas.as_ref();
+    if focused_element(&document)
+        .is_some_and(|focused| &focused != canvas && !ime_mirror.is_focused())
+    {
+        return true;
+    }
+    if document.has_focus().unwrap_or(false) {
+        return false;
+    }
+    let mut frame = browser_window.clone();
+    while let Ok(Some(parent)) = frame.parent() {
+        if parent == frame {
+            return false;
+        }
+        let Ok(Some(element)) = frame.frame_element() else {
+            return true;
+        };
+        if parent
+            .document()
+            .and_then(|document| focused_element(&document))
+            .is_some_and(|focused| focused != element)
+        {
+            return true;
+        }
+        frame = parent;
+    }
+    false
+}
+
+/// The element of `document` that has the focus: none while it is with the
+/// page as a whole, which the browser says as its body or root.
+fn focused_element(document: &web_sys::Document) -> Option<web_sys::Element> {
+    let focused = document.active_element()?;
+    let is_whole_page = document.document_element().as_ref() == Some(&focused)
+        || document
+            .body()
+            .is_some_and(|body| AsRef::<web_sys::Element>::as_ref(&body) == &focused);
+    (!is_whole_page).then_some(focused)
+}
+
 fn document_is_active(browser_window: &web_sys::Window) -> bool {
     document_visibility(browser_window).is_visible()
         && browser_window
@@ -894,6 +960,11 @@ impl PlatformWindow for WebWindow {
         // On desktop, the DOM input remains the keyboard event receiver even
         // when GPUI focuses a read-only surface. Blurring it would also disable
         // hardware shortcuts, unlike a native window.
+        if change == TextInputStateChange::FocusGained && !self.inner.may_take_focus() {
+            // The window's first press brings the focus, as in any part of a page.
+            self.inner.ime_mirror.set_read_only(false);
+            return;
+        }
         if self.inner.touch_input {
             match change {
                 TextInputStateChange::FocusGained => self.inner.show_virtual_keyboard(),
