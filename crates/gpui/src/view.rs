@@ -552,7 +552,7 @@ fn prepaint_view(
                 // and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
                     && element_state.cache_key.bounds.size == bounds.size
-                    && element_state.cache_key.content_mask == content_mask
+                    && window.cuts_as_before(&element_state.cache_key.content_mask, &content_mask)
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && element_state.cache_key.filter == filter
@@ -570,6 +570,7 @@ fn prepaint_view(
                     element_state.prepaint_range = prepaint_start..prepaint_end;
                     element_state.prepaint_frame = window.frames_drawn;
                     element_state.cache_key.bounds = bounds;
+                    element_state.cache_key.content_mask = content_mask;
                     element_state.paint_move = moved;
 
                     return (None, element_state);
@@ -630,7 +631,7 @@ fn reuse_move(
         return Some(None);
     }
     let outer = state.cache_key.content_mask;
-    if outer.transform != crate::TransformationMatrix::unit() {
+    if outer.transform != crate::TransformationMatrix::unit() || outer.outer != 0 {
         return None;
     }
     let clip = outer.bounds;

@@ -222,9 +222,7 @@ impl Element for NativeViewElement {
         };
         let id = self.0.0.id;
         // A platform view sits in the window unrotated, at its transformed bounding box.
-        let (bounds, content_mask, _) = window
-            .snapped_content_mask()
-            .untransformed(window.snap_bounds(hitbox.bounds));
+        let (bounds, content_mask, _) = window.untransformed(window.snap_bounds(hitbox.bounds));
         window.next_frame.scene.insert_primitive(PaintNativeView {
             order: 0,
             id,
@@ -283,7 +281,7 @@ impl Window {
     /// The native view that a mouse event at this position reaches, if no
     /// GPUI hitbox is above it there.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
-        let hit_test = self.rendered_frame.hit_test(position);
+        let hit_test = self.rendered_frame.hit_test(position, self.scale_factor());
         let topmost = hit_test.ids.first()?;
         self.rendered_frame
             .scene

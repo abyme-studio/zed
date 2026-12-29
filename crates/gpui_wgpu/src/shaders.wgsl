@@ -119,7 +119,8 @@ struct Corners {
 
 // GPUI's `ContentMask`: its rectangle, a rounded rectangle cut on its curve when a radius is above
 // zero, and a linear fade from `fade_from` (whole) to `fade_to` (gone) when they differ. All of it,
-// and the primitive it masks, is in coordinates that `transform` maps to the window's.
+// and the primitive it masks, is in coordinates that `transform` maps to the window's. `outer` names
+// the mask around a turned one, which cuts too, by its index in the clips and one more: 0 for none.
 struct ContentMask {
     bounds: Bounds,
     rounded: Bounds,
@@ -127,6 +128,8 @@ struct ContentMask {
     fade_from: vec2<f32>,
     fade_to: vec2<f32>,
     transform: TransformationMatrix,
+    outer: u32,
+    pad: u32,
 }
 
 struct Edges {
@@ -398,11 +401,13 @@ fn rounded_rect_alpha(point: vec2<f32>, rect: Bounds, radii: Corners) -> f32 {
     return saturate(0.5 - quad_sdf(point, rect, radii));
 }
 
-// Whether a content mask cuts more than its rectangle: a rounded rectangle or a fade.
+// Whether a content mask cuts more than its rectangle: a rounded rectangle, a fade or the mask
+// around it.
 fn has_rounded_mask(mask: ContentMask) -> bool {
     let radii = mask.corner_radii;
     return radii.top_left != 0.0 || radii.top_right != 0.0 || radii.bottom_right != 0.0
-        || radii.bottom_left != 0.0 || any(mask.fade_from != mask.fade_to);
+        || radii.bottom_left != 0.0 || any(mask.fade_from != mask.fade_to)
+        || mask.outer != 0u;
 }
 
 // How much of a point a content mask's linear fade keeps: 1 up to `fade_from`, 0 from `fade_to`.
@@ -416,9 +421,29 @@ fn fade_alpha(point: vec2<f32>, whole: vec2<f32>, gone: vec2<f32>) -> f32 {
 }
 
 // How much of a point a content mask keeps: its rounded rectangle, 1 inside and 0 past its curve,
-// times its fade.
-fn content_mask_alpha(point: vec2<f32>, mask: ContentMask) -> f32 {
-    return rounded_rect_alpha(point, mask.rounded, mask.corner_radii) * fade_alpha(point, mask.fade_from, mask.fade_to);
+// times its fade, times what the masks around it keep. `pixel` is the point in the window.
+fn content_mask_alpha(point: vec2<f32>, mask: ContentMask, pixel: vec2<f32>) -> f32 {
+    return rounded_rect_alpha(point, mask.rounded, mask.corner_radii)
+        * fade_alpha(point, mask.fade_from, mask.fade_to) * clips_alpha(pixel, mask.outer);
+}
+
+// How much of a pixel the masks around a turned one keep, each asked in its own coordinates: its
+// rectangle and rounded rectangle, with a pixel of the window of antialiasing, and its fade.
+fn clips_alpha(pixel: vec2<f32>, outermost: u32) -> f32 {
+    var alpha = 1.0;
+    var outer = outermost;
+    while (outer != 0u && alpha > 0.0) {
+        let clip = load_clip(outer - 1u);
+        let point = from_window(pixel, clip);
+        let scale = sqrt(abs(determinant(clip.transform.rotation_scale)));
+        alpha *= saturate(0.5 - scale * quad_sdf(point, clip.bounds, Corners(0.0, 0.0, 0.0, 0.0)));
+        if (has_rounded_corners(clip.corner_radii)) {
+            alpha *= saturate(0.5 - scale * quad_sdf(point, clip.rounded, clip.corner_radii));
+        }
+        alpha *= fade_alpha(point, clip.fade_from, clip.fade_to);
+        outer = clip.outer;
+    }
+    return alpha;
 }
 
 fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
@@ -629,9 +654,6 @@ struct Quad {
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
-    // A whole number of 16-byte texels for the WebGL decoder.
-    pad0: u32,
-    pad1: u32,
 }
 
 fn has_rounded_corners(corner_radii: Corners) -> bool {
@@ -713,7 +735,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     let quad = load_quad(input.quad_id);
     let position = from_window(input.position.xy, quad.content_mask);
-    let mask_alpha = content_mask_alpha(position, quad.content_mask);
+    let mask_alpha = content_mask_alpha(position, quad.content_mask, input.position.xy);
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let background = background_color(prepared, quad.background, quad.bounds, position);
@@ -1248,7 +1270,7 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     let shadow = load_shadow(input.shadow_id);
     let position = from_window(input.position.xy, shadow.content_mask);
-    let mask_alpha = content_mask_alpha(position, shadow.content_mask);
+    let mask_alpha = content_mask_alpha(position, shadow.content_mask, input.position.xy);
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
@@ -1448,7 +1470,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         input.background_tag);
     let color = background_color(prepared, paint.color, paint.bounds, center);
     return masked(blend_color(color, coverage),
-        content_mask_alpha(center, paint.content_mask));
+        content_mask_alpha(center, paint.content_mask, pixel_center));
 }
 
 // --- underlines --- //
@@ -1495,7 +1517,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
 
     let underline = load_underline(input.underline_id);
     let position = from_window(input.position.xy, underline.content_mask);
-    let mask_alpha = content_mask_alpha(position, underline.content_mask);
+    let mask_alpha = content_mask_alpha(position, underline.content_mask, input.position.xy);
     if (underline.wavy == 0u) {
         return masked(blend_color(input.color, input.color.a), mask_alpha);
     }
@@ -1564,7 +1586,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
     let mask = load_mono_sprite(input.sprite_id).content_mask;
     return masked(blend_color(input.color, alpha_corrected),
-        content_mask_alpha(from_window(input.position.xy, mask), mask));
+        content_mask_alpha(from_window(input.position.xy, mask), mask, input.position.xy));
 }
 
 // --- polychrome sprites --- //
@@ -1628,7 +1650,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let position = from_window(input.position.xy, sprite.content_mask);
     let distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
     return masked(blend_color(color, input.opacity * saturate(0.5 - distance)),
-        content_mask_alpha(position, sprite.content_mask));
+        content_mask_alpha(position, sprite.content_mask, input.position.xy));
 }
 
 // --- surfaces --- //

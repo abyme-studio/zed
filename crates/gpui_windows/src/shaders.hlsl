@@ -50,6 +50,9 @@ struct ContentMask {
     float2 fade_from;
     float2 fade_to;
     TransformationMatrix transform;
+    // The mask around a turned one: not cut to here, as `rounded` and the fade are not.
+    uint outer;
+    uint pad;
 };
 
 struct Edges {
@@ -531,7 +534,6 @@ struct Quad {
     Hsla border_color;
     Corners corner_radii;
     Edges border_widths;
-    uint2 pad;
 };
 
 bool has_rounded_corners(Corners corner_radii) {

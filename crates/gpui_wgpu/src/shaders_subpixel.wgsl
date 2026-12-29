@@ -56,6 +56,6 @@ fn fs_subpixel_sprite(input: SubpixelSpriteOutput) -> SubpixelSpriteFragmentOutp
     out.foreground = vec4<f32>(input.color.rgb, 1.0);
     let mask = b_subpixel_sprites[input.sprite_id].content_mask;
     out.alpha = vec4<f32>(input.color.a * alpha_corrected
-        * content_mask_alpha(from_window(input.position.xy, mask), mask), 1.0);
+        * content_mask_alpha(from_window(input.position.xy, mask), mask, input.position.xy), 1.0);
     return out;
 }

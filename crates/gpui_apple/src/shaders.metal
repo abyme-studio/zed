@@ -46,7 +46,9 @@ float rounded_rect_alpha(float2 point, float4 rect, float4 radii);
 float4 content_mask_rect(ContentMask_ScaledPixels mask);
 float4 content_mask_radii(ContentMask_ScaledPixels mask);
 bool has_rounded_mask(ContentMask_ScaledPixels mask);
-float content_mask_alpha(float2 point, ContentMask_ScaledPixels mask);
+float content_mask_alpha(float2 point, ContentMask_ScaledPixels mask, float2 pixel,
+                         constant ContentMask_ScaledPixels *clips);
+float clips_alpha(float2 pixel, uint outer, constant ContentMask_ScaledPixels *clips);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
 
@@ -485,11 +487,14 @@ float quarter_ellipse_sdf(float2 point, float2 radii) {
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
-                              [[buffer(QuadInputIndex_Quads)]]) {
+                              [[buffer(QuadInputIndex_Quads)]],
+                              constant ContentMask_ScaledPixels *clips
+                              [[buffer(GlobalInputIndex_Clips)]]) {
   float4 color = quad_color(input, quads);
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
     ContentMask_ScaledPixels mask = quads[input.quad_id].content_mask;
-    color.a *= content_mask_alpha(from_window(input.position.xy, mask), mask);
+    color.a *= content_mask_alpha(from_window(input.position.xy, mask), mask,
+                                  input.position.xy, clips);
   }
   return color;
 }
@@ -631,7 +636,9 @@ vertex ShadowFragmentInput shadow_vertex(
 
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
-                                [[buffer(ShadowInputIndex_Shadows)]]) {
+                                [[buffer(ShadowInputIndex_Shadows)]],
+                                constant ContentMask_ScaledPixels *clips
+                                [[buffer(GlobalInputIndex_Clips)]]) {
   Shadow shadow = shadows[input.shadow_id];
   float2 position = from_window(input.position.xy, shadow.content_mask);
 
@@ -658,7 +665,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     alpha *= saturate(0.5 - element_distance);
   }
 
-  alpha *= content_mask_alpha(position, shadow.content_mask);
+  alpha *= content_mask_alpha(position, shadow.content_mask, input.position.xy, clips);
   return input.color * float4(1., 1., 1., alpha);
 }
 
@@ -690,7 +697,9 @@ vertex UnderlineFragmentInput underline_vertex(
 
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
                                    constant Underline *underlines
-                                   [[buffer(UnderlineInputIndex_Underlines)]]) {
+                                   [[buffer(UnderlineInputIndex_Underlines)]],
+                                   constant ContentMask_ScaledPixels *clips
+                                   [[buffer(GlobalInputIndex_Clips)]]) {
   const float WAVE_FREQUENCY = 2.0;
   const float WAVE_HEIGHT_RATIO = 0.8;
 
@@ -700,7 +709,8 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
 
   Underline underline = underlines[input.underline_id];
   float2 position = from_window(input.position.xy, underline.content_mask);
-  float mask_alpha = content_mask_alpha(position, underline.content_mask);
+  float mask_alpha =
+      content_mask_alpha(position, underline.content_mask, input.position.xy, clips);
   if (underline.wavy == 0u) {
     return input.color * float4(1., 1., 1., mask_alpha);
   }
@@ -761,6 +771,7 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
 fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    constant ContentMask_ScaledPixels *clips [[buffer(GlobalInputIndex_Clips)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   if (any(input.clip_distance < float4(0.0))) {
     return float4(0.0);
@@ -772,7 +783,8 @@ fragment float4 monochrome_sprite_fragment(
       atlas_texture.sample(atlas_texture_sampler, input.tile_position);
   float4 color = input.color;
   ContentMask_ScaledPixels mask = sprites[input.sprite_id].content_mask;
-  color.a *= sample.a * content_mask_alpha(from_window(input.position.xy, mask), mask);
+  color.a *= sample.a * content_mask_alpha(from_window(input.position.xy, mask), mask,
+                                           input.position.xy, clips);
   return color;
 }
 
@@ -822,6 +834,7 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    constant ContentMask_ScaledPixels *clips [[buffer(GlobalInputIndex_Clips)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
@@ -839,7 +852,7 @@ fragment float4 polychrome_sprite_fragment(
   float2 position = from_window(input.position.xy, sprite.content_mask);
   float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
   color.a *= input.opacity * saturate(0.5 - distance) *
-             content_mask_alpha(position, sprite.content_mask);
+             content_mask_alpha(position, sprite.content_mask, input.position.xy, clips);
   return color;
 }
 
@@ -956,7 +969,8 @@ fragment float4 path_tile_fragment(
     PathTileFragmentInput input [[stage_in]],
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
-    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
+    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
+    constant ContentMask_ScaledPixels *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 pixel_center = floor(input.position.xy) + 0.5;
   if (input.background.tag == 0u &&
       (any(pixel_center < input.curve_box.xy) || any(pixel_center > input.curve_box.zw))) {
@@ -999,7 +1013,7 @@ fragment float4 path_tile_fragment(
   float4 color = background_color(input.background, paint.color,
                                   paint.bounds, center);
   return float4(color.rgb, color.a * coverage *
-                               content_mask_alpha(center, paint.content_mask));
+                               content_mask_alpha(center, paint.content_mask, pixel_center, clips));
 }
 
 struct SurfaceVertexOutput {
@@ -1314,10 +1328,12 @@ float4 content_mask_radii(ContentMask_ScaledPixels mask) {
                 mask.corner_radii.bottom_right, mask.corner_radii.bottom_left);
 }
 
-// Whether a content mask cuts more than its rectangle: a rounded rectangle or a fade.
+// Whether a content mask cuts more than its rectangle: a rounded rectangle, a fade or the mask
+// around it.
 bool has_rounded_mask(ContentMask_ScaledPixels mask) {
   return any(content_mask_radii(mask) != float4(0.)) ||
-         mask.fade_from.x != mask.fade_to.x || mask.fade_from.y != mask.fade_to.y;
+         mask.fade_from.x != mask.fade_to.x || mask.fade_from.y != mask.fade_to.y ||
+         mask.outer != 0u;
 }
 
 // How much of a point a content mask's linear fade keeps: 1 up to `fade_from`, 0 from `fade_to`.
@@ -1331,11 +1347,35 @@ float fade_alpha(float2 point, float2 from, float2 to) {
 }
 
 // How much of a point a content mask keeps: its rounded rectangle, 1 inside and 0 past its curve,
-// times its fade.
-float content_mask_alpha(float2 point, ContentMask_ScaledPixels mask) {
+// times its fade, times what the masks around it keep. `pixel` is the point in the window.
+float content_mask_alpha(float2 point, ContentMask_ScaledPixels mask, float2 pixel,
+                         constant ContentMask_ScaledPixels *clips) {
   return rounded_rect_alpha(point, content_mask_rect(mask), content_mask_radii(mask)) *
          fade_alpha(point, float2(mask.fade_from.x, mask.fade_from.y),
-                    float2(mask.fade_to.x, mask.fade_to.y));
+                    float2(mask.fade_to.x, mask.fade_to.y)) *
+         clips_alpha(pixel, mask.outer, clips);
+}
+
+// How much of a pixel the masks around a turned one keep, each asked in its own coordinates: its
+// rectangle and rounded rectangle, with a pixel of the window of antialiasing, and its fade.
+float clips_alpha(float2 pixel, uint outer, constant ContentMask_ScaledPixels *clips) {
+  float alpha = 1.;
+  while (outer != 0u && alpha > 0.) {
+    ContentMask_ScaledPixels clip = clips[outer - 1u];
+    float2 point = from_window(pixel, clip);
+    TransformationMatrix t = clip.transform;
+    float scale = sqrt(fabs(t.rotation_scale[0][0] * t.rotation_scale[1][1] -
+                            t.rotation_scale[0][1] * t.rotation_scale[1][0]));
+    Corners_ScaledPixels square = {0., 0., 0., 0.};
+    alpha *= saturate(0.5 - scale * quad_sdf(point, clip.bounds, square));
+    if (has_rounded_corners(clip.corner_radii)) {
+      alpha *= saturate(0.5 - scale * quad_sdf(point, clip.rounded, clip.corner_radii));
+    }
+    alpha *= fade_alpha(point, float2(clip.fade_from.x, clip.fade_from.y),
+                        float2(clip.fade_to.x, clip.fade_to.y));
+    outer = clip.outer;
+  }
+  return alpha;
 }
 
 // Signed distance of the point to the quad's border - positive outside the

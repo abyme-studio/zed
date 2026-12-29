@@ -879,7 +879,12 @@ impl MetalRenderer {
             }),
             !blur_cuts.is_empty(),
         )?;
-        set_pass_globals(&command_encoder, viewport_size, depth_scale);
+        set_pass_globals(
+            &command_encoder,
+            viewport_size,
+            depth_scale,
+            &instance_bindings.clips,
+        );
         let mut opaque_end = blur_cuts.first().copied().unwrap_or(quad_count);
         let mut blur_cut = 0;
         self.draw_opaque_quads(
@@ -976,7 +981,12 @@ impl MetalRenderer {
                         None,
                         true,
                     )?;
-                    set_pass_globals(&command_encoder, viewport_size, depth_scale);
+                    set_pass_globals(
+                        &command_encoder,
+                        viewport_size,
+                        depth_scale,
+                        &instance_bindings.clips,
+                    );
                     blur_cut += 1;
                     let opaque_start = opaque_end;
                     opaque_end = blur_cuts.get(blur_cut).copied().unwrap_or(quad_count);
@@ -1618,14 +1628,17 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
-/// The values every vertex shader reads, set again on each pass of a frame.
+/// The values every vertex shader reads, and the scene's clips, which most fragment shaders do, set
+/// again on each pass of a frame.
 fn set_pass_globals(
     command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     viewport_size: Size<DevicePixels>,
     depth_scale: f32,
+    clips: &InstanceBinding,
 ) {
     // SAFETY: Metal copies both values, which match every vertex shader's
-    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments. The clips match
+    // the fragment shaders' `GlobalInputIndex_Clips`; Metal retains their buffer.
     unsafe {
         command_encoder.setVertexBytes_length_atIndex(
             ptr::NonNull::from(&viewport_size).cast(),
@@ -1636,6 +1649,11 @@ fn set_pass_globals(
             ptr::NonNull::from(&depth_scale).cast(),
             mem::size_of_val(&depth_scale),
             GlobalInputIndex::DepthScale as usize,
+        );
+        command_encoder.setFragmentBuffer_offset_atIndex(
+            Some(&clips.buffer),
+            clips.offset,
+            GlobalInputIndex::Clips as usize,
         );
     }
 }
@@ -1659,6 +1677,7 @@ struct InstanceBinding {
 }
 
 struct InstanceBindings {
+    clips: InstanceBinding,
     quads: InstanceBinding,
     path_tiles: InstanceBinding,
     path_curves: InstanceBinding,
@@ -1679,6 +1698,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
     Ok(InstanceBindings {
+        clips: writer.write(&scene.clips)?,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
@@ -1837,12 +1857,14 @@ impl InstanceBufferWriter {
     }
 }
 
-/// Vertex buffer slots bound once per render pass and shared by every
-/// pipeline. Each primitive's own slots start after these.
+/// Buffer slots bound once per render pass and shared by every pipeline: the
+/// vertex shaders' first two, which each primitive's own slots start after,
+/// and one of the fragment shaders past any of those.
 #[repr(C)]
 enum GlobalInputIndex {
     ViewportSize = 0,
     DepthScale = 1,
+    Clips = 8,
 }
 
 #[repr(C)]
@@ -1926,7 +1948,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Point;
+    use gpui::{Point, Quad};
     use objc2_core_foundation::{CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
@@ -2069,6 +2091,64 @@ mod tests {
                 p.0
             );
         }
+    }
+
+    #[test]
+    fn a_quad_is_cut_by_every_mask_around_its_own() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut scene = Scene::default();
+        // More masks than there is room for at first, so what the shaders read of them is made anew.
+        let rect = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: Point {
+                x: ScaledPixels(x),
+                y: ScaledPixels(y),
+            },
+            size: Size {
+                width: ScaledPixels(width),
+                height: ScaledPixels(height),
+            },
+        };
+        for _ in 0..100 {
+            scene.clips.push(ContentMask::default());
+        }
+        // The left half of the window, and in it, in coordinates turned by 90 degrees about 32, 32,
+        // what is the window's upper half.
+        scene.clips.push(ContentMask {
+            bounds: rect(0.0, 0.0, 32.0, 64.0),
+            ..Default::default()
+        });
+        let mut turned = gpui::TransformationMatrix::unit();
+        turned.rotation_scale = [[0.0, -1.0], [1.0, 0.0]];
+        turned.translation = [64.0, 0.0];
+        scene.clips.push(ContentMask {
+            bounds: rect(0.0, 0.0, 32.0, 64.0),
+            transform: turned,
+            outer: 101,
+            ..Default::default()
+        });
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: Default::default(),
+            bounds: rect(0.0, 0.0, 64.0, 64.0),
+            content_mask: ContentMask {
+                bounds: rect(0.0, 0.0, 64.0, 64.0),
+                outer: 102,
+                ..Default::default()
+            },
+            background: gpui::red().into(),
+            border_color: gpui::red(),
+            corner_radii: Default::default(),
+            border_widths: Default::default(),
+        });
+        scene.finish();
+
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+        assert_eq!(image.get_pixel(16, 16).0, [255, 0, 0, 255]);
+        for (x, y) in [(48, 16), (16, 48), (48, 48)] {
+            assert_ne!(image.get_pixel(x, y).0[0], 255, "at {x}, {y}");
+        }
+        Ok(())
     }
 
     #[test]

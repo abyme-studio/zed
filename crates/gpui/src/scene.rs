@@ -66,6 +66,10 @@ pub struct Scene {
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     pub backdrop_blurs: Vec<BackdropBlur>,
+    /// The masks turned ones are inside, which cut what is drawn under those too, each in its own
+    /// coordinates: `ContentMask::outer` names one by its index and one more. One comes after the
+    /// one it is itself inside.
+    pub clips: Vec<ContentMask<ScaledPixels>>,
 }
 
 #[expect(missing_docs)]
@@ -86,6 +90,50 @@ impl Scene {
         self.native_views.clear();
         self.animations.clear();
         self.backdrop_blurs.clear();
+        self.clips.clear();
+    }
+
+    /// Keeps `clip`, and says what `ContentMask::outer` names it by.
+    pub(crate) fn push_clip(&mut self, clip: ContentMask<ScaledPixels>) -> u32 {
+        // What is beside each other in a box is mostly turned one after the other.
+        const LOOKED_AT: usize = 8;
+        let start = self.clips.len().saturating_sub(LOOKED_AT);
+        let index = match self.clips[start..].iter().position(|kept| *kept == clip) {
+            Some(index) => start + index,
+            None => {
+                self.clips.push(clip);
+                self.clips.len() - 1
+            }
+        };
+        index as u32 + 1
+    }
+
+    /// The masks from `outer` outwards.
+    pub(crate) fn clips_from(
+        &self,
+        outer: u32,
+    ) -> impl Iterator<Item = &ContentMask<ScaledPixels>> {
+        let clip = |outer: u32| self.clips.get((outer as usize).checked_sub(1)?);
+        std::iter::successors(clip(outer), move |inner| clip(inner.outer))
+    }
+
+    /// Whether `position`, in the window, is inside the rectangles of `outer` and those around it.
+    pub(crate) fn clips_contain(&self, outer: u32, position: Point<ScaledPixels>) -> bool {
+        self.clips_from(outer).all(|clip| {
+            clip.transform.inverse().is_some_and(|inverse| {
+                let position = inverse.apply(position.map(|value| crate::px(value.0)));
+                clip.bounds
+                    .contains(&position.map(|value| ScaledPixels(value.0)))
+            })
+        })
+    }
+
+    /// Keeps `outer` of `prev_scene`, and those around it, here too, and says what names it here.
+    pub(crate) fn carry_clip(&mut self, prev_scene: &Scene, outer: u32) -> u32 {
+        let clips: SmallVec<[_; 4]> = prev_scene.clips_from(outer).copied().collect();
+        clips.into_iter().rev().fold(0, |outer, clip| {
+            self.push_clip(ContentMask { outer, ..clip })
+        })
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -292,14 +340,19 @@ impl Scene {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
-                    // Animation ids index the scene they were inserted into.
-                    if let Primitive::MonochromeSprite(sprite) = primitive
+                    // Clips and animation ids index the scene they were inserted into.
+                    let mut primitive = primitive.clone();
+                    let outer = primitive.content_mask().outer;
+                    if outer != 0 {
+                        primitive.content_mask_mut().outer = self.carry_clip(prev_scene, outer);
+                    }
+                    if let Primitive::MonochromeSprite(sprite) = &primitive
                         && let Some(animation) =
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        self.insert_primitive(primitive);
                     }
                 }
                 PaintOperation::StartLayer => self.push_layer(),
@@ -614,6 +667,21 @@ impl Primitive {
         }
     }
 
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.paint.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::NativeView(native_view) => &mut native_view.content_mask,
+            Primitive::BackdropBlur(blur) => &mut blur.content_mask,
+        }
+    }
+
     /// This primitive drawn `delta` further on, recorded under `outer`, as a cached view's is when
     /// the view is reused at another origin (view.rs): its clip is carried by
     /// [`ContentMask::moved_under`]. `None` for what can't be carried so: a path (its tiles were
@@ -625,7 +693,8 @@ impl Primitive {
         delta: Point<ScaledPixels>,
         outer: &ContentMask<ScaledPixels>,
     ) -> Option<Primitive> {
-        if self.content_mask().transform != TransformationMatrix::unit() {
+        let mask = self.content_mask();
+        if mask.transform != TransformationMatrix::unit() || mask.outer != 0 {
             return None;
         }
         let whole = delta.x.0.fract() == 0. && delta.y.0.fract() == 0.;
@@ -1018,8 +1087,6 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
-    /// A whole number of 16-byte texels, for renderers that read quads from a texture.
-    pub pad: [u32; 2],
 }
 
 impl From<Quad> for Primitive {

@@ -1,4 +1,7 @@
 @group(1) @binding(0) var t_instances: texture_2d<u32>;
+// The scene's clips, `CLIPS_PER_ROW` side by side in a row, each the six texels of a `ContentMask`.
+@group(0) @binding(2) var t_clips: texture_2d<u32>;
+const CLIPS_PER_ROW: u32 = 64u;
 
 // Each texel of `t_instances` packs four 32-bit words of instance data. Most
 // records are read strictly front to back through a cursor that keeps the
@@ -75,7 +78,27 @@ fn read_bounds(cursor: ptr<function, InstanceCursor>) -> Bounds {
 }
 
 fn read_content_mask(cursor: ptr<function, InstanceCursor>) -> ContentMask {
-    return ContentMask(read_bounds(cursor), read_bounds(cursor), read_corners(cursor), read_vec2_f32(cursor), read_vec2_f32(cursor), read_transformation(cursor));
+    return ContentMask(read_bounds(cursor), read_bounds(cursor), read_corners(cursor), read_vec2_f32(cursor), read_vec2_f32(cursor), read_transformation(cursor), read_word(cursor), read_word(cursor));
+}
+
+fn load_clip(index: u32) -> ContentMask {
+    let at = vec2<i32>(i32(index % CLIPS_PER_ROW) * 6, i32(index / CLIPS_PER_ROW));
+    let bounds = bitcast<vec4<f32>>(textureLoad(t_clips, at, 0));
+    let rounded = bitcast<vec4<f32>>(textureLoad(t_clips, at + vec2<i32>(1, 0), 0));
+    let radii = bitcast<vec4<f32>>(textureLoad(t_clips, at + vec2<i32>(2, 0), 0));
+    let fade = bitcast<vec4<f32>>(textureLoad(t_clips, at + vec2<i32>(3, 0), 0));
+    let turn = bitcast<vec4<f32>>(textureLoad(t_clips, at + vec2<i32>(4, 0), 0));
+    let last = textureLoad(t_clips, at + vec2<i32>(5, 0), 0);
+    return ContentMask(
+        Bounds(bounds.xy, bounds.zw),
+        Bounds(rounded.xy, rounded.zw),
+        Corners(radii.x, radii.y, radii.z, radii.w),
+        fade.xy,
+        fade.zw,
+        TransformationMatrix(mat2x2<f32>(turn.xy, turn.zw), bitcast<vec2<f32>>(last.xy)),
+        last.z,
+        last.w,
+    );
 }
 
 fn read_corners(cursor: ptr<function, InstanceCursor>) -> Corners {
@@ -167,7 +190,6 @@ fn load_quad(instance_id: u32) -> Quad {
     let values4 = bitcast<vec4<f32>>(texel4);
     let values5 = bitcast<vec4<f32>>(texel5);
     let values6 = bitcast<vec4<f32>>(texel6);
-    let values7 = bitcast<vec4<f32>>(texel7);
     let values8 = bitcast<vec4<f32>>(texel8);
     let values9 = bitcast<vec4<f32>>(texel9);
     let values10 = bitcast<vec4<f32>>(texel10);
@@ -187,34 +209,34 @@ fn load_quad(instance_id: u32) -> Quad {
             values4.zw,
             values5.xy,
             TransformationMatrix(mat2x2<f32>(values5.zw, values6.xy), values6.zw),
-        ),
-        Background(
             texel7.x,
             texel7.y,
-            Hsla(values7.z, values7.w, values8.x, values8.y),
-            values8.z,
+        ),
+        Background(
+            texel7.z,
+            texel7.w,
+            Hsla(values8.x, values8.y, values8.z, values8.w),
+            values9.x,
             array<LinearColorStop, 2>(
                 LinearColorStop(
-                    Hsla(values8.w, values9.x, values9.y, values9.z),
-                    values9.w,
+                    Hsla(values9.y, values9.z, values9.w, values10.x),
+                    values10.y,
                 ),
                 LinearColorStop(
-                    Hsla(values10.x, values10.y, values10.z, values10.w),
-                    values11.x,
+                    Hsla(values10.z, values10.w, values11.x, values11.y),
+                    values11.z,
                 ),
             ),
-            texel11.y,
+            texel11.w,
         ),
-        Hsla(values11.z, values11.w, values12.x, values12.y),
-        Corners(values12.z, values12.w, values13.x, values13.y),
-        Edges(values13.z, values13.w, values14.x, values14.y),
-        texel14.z,
-        texel14.w,
+        Hsla(values12.x, values12.y, values12.z, values12.w),
+        Corners(values13.x, values13.y, values13.z, values13.w),
+        Edges(values14.x, values14.y, values14.z, values14.w),
     );
 }
 
 fn load_shadow(instance_id: u32) -> Shadow {
-    var cursor = instance_cursor(instance_id * 46u);
+    var cursor = instance_cursor(instance_id * 48u);
     return Shadow(
         read_word(&cursor),
         read_f32(&cursor),
@@ -258,7 +280,7 @@ fn load_path_curve(index: u32) -> PathCurve {
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    var cursor = instance_cursor((globals.path_paint_base + index) * 46u);
+    var cursor = instance_cursor((globals.path_paint_base + index) * 48u);
     return PathPaint(
         read_bounds(&cursor),
         read_content_mask(&cursor),
@@ -269,7 +291,7 @@ fn load_path_paint(index: u32) -> PathPaint {
 }
 
 fn load_underline(instance_id: u32) -> Underline {
-    var cursor = instance_cursor(instance_id * 34u);
+    var cursor = instance_cursor(instance_id * 36u);
     return Underline(
         read_word(&cursor),
         read_word(&cursor),
@@ -282,7 +304,7 @@ fn load_underline(instance_id: u32) -> Underline {
 }
 
 fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
-    var cursor = instance_cursor(instance_id * 46u);
+    var cursor = instance_cursor(instance_id * 48u);
     return MonochromeSprite(
         read_word(&cursor),
         read_word(&cursor),
@@ -295,7 +317,7 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
 }
 
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
-    var cursor = instance_cursor(instance_id * 42u);
+    var cursor = instance_cursor(instance_id * 44u);
     return PolychromeSprite(
         read_word(&cursor),
         read_f32(&cursor),

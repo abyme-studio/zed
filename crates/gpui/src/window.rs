@@ -894,7 +894,9 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hit_test = window.rendered_frame.hit_test(position);
+        let hit_test = window
+            .rendered_frame
+            .hit_test(position, window.scale_factor());
         hit_test
             .ids
             .iter()
@@ -1203,7 +1205,8 @@ impl Frame {
             .into_inner()
     }
 
-    pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+    /// `scale_factor` is the window's: the masks around a turned hitbox's own are in device pixels.
+    pub(crate) fn hit_test(&self, position: Point<Pixels>, scale_factor: f32) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
@@ -1216,7 +1219,11 @@ impl Frame {
             } else {
                 transform.inverse().map(|inverse| inverse.apply(position))
             };
-            if local_position.is_some_and(|position| bounds.contains(&position)) {
+            if local_position.is_some_and(|position| bounds.contains(&position))
+                && self
+                    .scene
+                    .clips_contain(hitbox.content_mask.outer, position.scale(scale_factor))
+            {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -2703,6 +2710,18 @@ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     /// translation in `P`. The unit transformation, unless drawn inside
     /// [`Window::with_transformation`].
     pub transform: TransformationMatrix,
+    /// The mask around a turned one, which cuts what is drawn too, in its own coordinates: one more
+    /// than its index in the scene's `clips`, or zero for none. See [`Window::with_transformation`].
+    pub outer: u32,
+    /// A whole number of 16-byte texels, for renderers that read masks from a texture.
+    pub pad: u32,
+}
+
+/// Whether `mask`, taken through `transformation`, is a mask of the new coordinates: its rectangle
+/// stays upright, and its round corners stay round.
+fn carries_mask(transformation: &TransformationMatrix, mask: &ContentMask<Pixels>) -> bool {
+    let [[a, b], [c, d]] = transformation.rotation_scale;
+    b == 0. && c == 0. && a > 0. && d > 0. && (a == d || !mask.is_rounded())
 }
 
 impl ContentMask<Pixels> {
@@ -2747,13 +2766,15 @@ impl ContentMask<Pixels> {
             fade_from: self.fade_from.scale(factor),
             fade_to: self.fade_to.scale(factor),
             transform: self.transform.scale_translation(factor),
+            outer: self.outer,
+            pad: 0,
         }
     }
 
     /// Intersect the content mask with the given content mask. The bounds intersect; the rounded
     /// rectangle is this mask's when it rounds, else the other's (one rounded rectangle is kept,
     /// the innermost when this is the newer mask). The fade is kept the same way. Both are taken
-    /// to be in the other's coordinates, whose transformation the result keeps.
+    /// to be in the other's coordinates, whose transformation and outer mask the result keeps.
     pub fn intersect(&self, other: &Self) -> Self {
         let bounds = self.bounds.intersect(&other.bounds);
         let round = if self.is_rounded() { self } else { other };
@@ -2765,6 +2786,8 @@ impl ContentMask<Pixels> {
             fade_from: fade.fade_from,
             fade_to: fade.fade_to,
             transform: other.transform,
+            outer: other.outer,
+            pad: 0,
         }
     }
 }
@@ -2804,6 +2827,8 @@ where
                 self.fade_to + delta
             },
             transform: self.transform,
+            outer: self.outer,
+            pad: 0,
         }
     }
 }
@@ -2811,7 +2836,8 @@ where
 impl ContentMask<ScaledPixels> {
     /// `bounds` and this mask carried into the window's coordinates, with no transformation, and
     /// the factor lengths were scaled by on the way. Exact for a translation and a scale; under a
-    /// rotation, each rectangle becomes its bounding box. For what a renderer draws unrotated.
+    /// rotation, each rectangle becomes its bounding box. For what a renderer draws unrotated. The
+    /// masks around it stay as they are.
     pub fn untransformed(
         &self,
         bounds: Bounds<ScaledPixels>,
@@ -2832,6 +2858,8 @@ impl ContentMask<ScaledPixels> {
             fade_from: apply(self.fade_from),
             fade_to: apply(self.fade_to),
             transform: TransformationMatrix::unit(),
+            outer: self.outer,
+            pad: 0,
         };
         (transform.transform_bounds(bounds), mask, scale)
     }
@@ -4565,7 +4593,9 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self
+            .next_frame
+            .hit_test(self.mouse_position, self.scale_factor);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -4855,10 +4885,10 @@ impl Window {
         }
         let hitboxes = &self.rendered_frame.hitboxes
             [prepaint.start.hitboxes_index..prepaint.end.hitboxes_index];
-        if hitboxes
-            .iter()
-            .any(|hitbox| hitbox.content_mask.transform != TransformationMatrix::unit())
-        {
+        if hitboxes.iter().any(|hitbox| {
+            hitbox.content_mask.transform != TransformationMatrix::unit()
+                || hitbox.content_mask.outer != 0
+        }) {
             return false;
         }
         let scale = self.scale_factor();
@@ -4883,7 +4913,16 @@ impl Window {
         let hitboxes =
             &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
         match moved {
-            None => self.next_frame.hitboxes.extend(hitboxes.iter().cloned()),
+            None => {
+                let next = &mut self.next_frame;
+                let drawn = &self.rendered_frame.scene;
+                for hitbox in hitboxes {
+                    let mut hitbox = hitbox.clone();
+                    let mask = &mut hitbox.content_mask;
+                    mask.outer = next.scene.carry_clip(drawn, mask.outer);
+                    next.hitboxes.push(hitbox);
+                }
+            }
             Some(moved) => self
                 .next_frame
                 .hitboxes
@@ -5109,9 +5148,10 @@ impl Window {
     /// scaled or rotated element is hovered and clicked where it is drawn. Call it in prepaint and
     /// in paint alike, around the same elements.
     ///
-    /// The current content mask is carried into the new coordinates by its bounding box, so under
-    /// a rotation, content can show slightly past an outer mask's corners. A platform view, a
-    /// surface and a backdrop blur are drawn at their transformed bounding box, unrotated.
+    /// The current content mask still cuts what is drawn, where it is in the window: a move or a
+    /// scale carries it into the new coordinates, and under a rotation it is kept beside them, in
+    /// its own ([`ContentMask::outer`]). A platform view, a surface and a backdrop blur are drawn
+    /// at their transformed bounding box, unrotated, and cut to such a mask's bounding box.
     pub fn with_transformation<R>(
         &mut self,
         transformation: TransformationMatrix,
@@ -5124,6 +5164,22 @@ impl Window {
         let current = self.content_mask();
         let transform = current.transform.compose(transformation);
         let mask = match transformation.inverse() {
+            // A rectangle is no longer one in the new coordinates, or its corners no longer round.
+            Some(inverse) if !carries_mask(&transformation, &current) => {
+                let outer = if self.cuts_nothing(&current) {
+                    0
+                } else {
+                    let clip = self.snapped_content_mask();
+                    self.next_frame.scene.push_clip(clip)
+                };
+                ContentMask {
+                    // Only so that what can't be seen is not drawn: the outer mask does the cutting.
+                    bounds: inverse.transform_bounds(current.bounds),
+                    transform,
+                    outer,
+                    ..ContentMask::default()
+                }
+            }
             Some(inverse) => {
                 let radius_scale = inverse.length_scale();
                 ContentMask {
@@ -5133,6 +5189,8 @@ impl Window {
                     fade_from: inverse.apply(current.fade_from),
                     fade_to: inverse.apply(current.fade_to),
                     transform,
+                    outer: current.outer,
+                    pad: 0,
                 }
             }
             // Flattened to a line or a point: nothing under it can be seen or hovered.
@@ -5145,6 +5203,63 @@ impl Window {
         let result = f(self);
         self.content_mask_stack.pop();
         result
+    }
+
+    /// Whether `mask` cuts nothing the window's own edges don't.
+    fn cuts_nothing(&self, mask: &ContentMask<Pixels>) -> bool {
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: self.viewport_size,
+        };
+        mask.outer == 0
+            && mask.transform == TransformationMatrix::unit()
+            && !mask.is_rounded()
+            && !mask.is_fading()
+            && viewport.intersect(&mask.bounds) == viewport
+    }
+
+    /// `bounds` and the current content mask in the window's coordinates, for what a renderer draws
+    /// unrotated and cuts by one mask alone ([`ContentMask::untransformed`]): the masks around a
+    /// turned one cut it by their bounding boxes, and the innermost that rounds or fades still does.
+    pub(crate) fn untransformed(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+    ) -> (Bounds<ScaledPixels>, ContentMask<ScaledPixels>, f32) {
+        let (bounds, mut mask, scale) = self.snapped_content_mask().untransformed(bounds);
+        for clip in self.next_frame.scene.clips_from(mask.outer) {
+            let (_, clip, _) = clip.untransformed(clip.bounds);
+            mask.bounds = mask.bounds.intersect(&clip.bounds);
+            if mask.corner_radii == Corners::default() {
+                mask.rounded = clip.rounded;
+                mask.corner_radii = clip.corner_radii;
+            }
+            if mask.fade_from == mask.fade_to {
+                mask.fade_from = clip.fade_from;
+                mask.fade_to = clip.fade_to;
+            }
+        }
+        mask.outer = 0;
+        (bounds, mask, scale)
+    }
+
+    /// Whether `drawn`, the mask a view of the last frame was drawn under, and `mask`, the current
+    /// one, cut the same: the masks around them are compared, not where each frame keeps them.
+    pub(crate) fn cuts_as_before(
+        &self,
+        drawn: &ContentMask<Pixels>,
+        mask: &ContentMask<Pixels>,
+    ) -> bool {
+        ContentMask { outer: 0, ..*drawn } == ContentMask { outer: 0, ..*mask }
+            && self
+                .rendered_frame
+                .scene
+                .clips_from(drawn.outer)
+                .map(|clip| ContentMask { outer: 0, ..*clip })
+                .eq(self
+                    .next_frame
+                    .scene
+                    .clips_from(mask.outer)
+                    .map(|clip| ContentMask { outer: 0, ..*clip }))
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement
@@ -5580,9 +5695,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         // Renderers blur an unrotated rectangle of the window.
-        let (bounds, content_mask, scale) = self
-            .snapped_content_mask()
-            .untransformed(self.cover_bounds(bounds));
+        let (bounds, content_mask, scale) = self.untransformed(self.cover_bounds(bounds));
         self.next_frame.scene.insert_primitive(BackdropBlur {
             order: 0,
             radius: radius.scale(scale_factor) * scale,
@@ -5708,7 +5821,6 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
-            pad: [0; 2],
         };
         self.insert_quad(quad);
     }
@@ -6269,9 +6381,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         // Renderers draw a surface as an unrotated rectangle of the window.
-        let (bounds, content_mask, _) = self
-            .snapped_content_mask()
-            .untransformed(self.snap_bounds(bounds));
+        let (bounds, content_mask, _) = self.untransformed(self.snap_bounds(bounds));
         self.next_frame.scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
@@ -7232,7 +7342,9 @@ impl Window {
                 ScrollDelta::Lines(point(x, y))
             }
         };
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position(), self.scale_factor());
         let room = ScrollRoom {
             delta,
             found: Cell::new(false),
@@ -7249,7 +7361,9 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position(), self.scale_factor());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -13099,7 +13213,7 @@ mod transformation_tests {
                 .id;
             points
                 .iter()
-                .map(|point| frame.hit_test(*point).ids.contains(&hitbox))
+                .map(|point| frame.hit_test(*point, 1.).ids.contains(&hitbox))
                 .collect()
         })
         .expect("draw window")
@@ -13141,6 +13255,102 @@ mod transformation_tests {
             ),
             [true, true, false, false]
         );
+    }
+
+    /// A box of 100 at `left` that hides what passes it, and in it one of 60 turned by 45 degrees
+    /// about the box's bottom right corner.
+    fn box_with_one_turned(left: Pixels) -> crate::Div {
+        div()
+            .absolute()
+            .left(left)
+            .top_0()
+            .size(px(100.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("turned")
+                    .absolute()
+                    .left(px(70.))
+                    .top(px(70.))
+                    .size(px(60.))
+                    .bg(crate::red())
+                    .on_click(|_, _, _| {})
+                    .transform(Transformation::rotate(radians(
+                        std::f32::consts::FRAC_PI_4,
+                    ))),
+            )
+    }
+
+    struct Cached {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Cached {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            box_with_one_turned(px(0.))
+        }
+    }
+
+    struct BesideAnother {
+        with_another: bool,
+        cached: Entity<Cached>,
+    }
+
+    impl Render for BesideAnother {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.with_another.then(|| box_with_one_turned(px(200.))))
+                .child(
+                    crate::AnyView::from(self.cached.clone())
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn what_is_turned_is_cut_and_hit_only_inside_the_box_around_it(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| BesideAnother {
+            with_another: true,
+            cached: cx.new(|_| Cached {
+                renders: renders.clone(),
+            }),
+        });
+        let check = |clips: usize, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let frame = &window.rendered_frame;
+                let scale_factor = window.scale_factor();
+                assert_eq!(frame.scene.clips.len(), clips);
+                // The first box's: its quad is drawn under the mask of that box, in the window.
+                let around = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+                let cut_by_it = |outer| {
+                    let clips: Vec<_> = frame.scene.clips_from(outer).collect();
+                    matches!(*clips, [clip] if clip.bounds == around.scale(scale_factor)
+                        && clip.transform == TransformationMatrix::unit())
+                };
+                let quads = &frame.scene.quads;
+                assert!(quads.iter().any(|quad| cut_by_it(quad.content_mask.outer)));
+                let hit = |at| !frame.hit_test(at, scale_factor).ids.is_empty();
+                assert!(hit(point(px(90.), px(90.))));
+                // In the turned one too, but past the box.
+                assert!(!hit(point(px(110.), px(110.))));
+            })
+            .expect("draw window");
+        };
+        check(2, cx);
+        assert_eq!(renders.get(), 1);
+        // Reused where the scene's clips are others than those it was recorded with.
+        window
+            .update(cx, |root, _, cx| {
+                root.with_another = false;
+                cx.notify();
+            })
+            .expect("window");
+        check(1, cx);
+        assert_eq!(renders.get(), 1);
     }
 
     #[gpui::test]
@@ -13337,7 +13547,7 @@ mod transformation_tests {
                     .iter()
                     .any(|quad| quad.background.solid == crate::red())
             );
-            assert!(frame.hit_test(point(px(60.), px(60.))).ids.is_empty());
+            assert!(frame.hit_test(point(px(60.), px(60.)), 1.).ids.is_empty());
         })
         .expect("draw window");
     }
