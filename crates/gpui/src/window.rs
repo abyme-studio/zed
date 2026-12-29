@@ -1404,6 +1404,7 @@ pub struct Window {
     last_input_modality: InputModality,
     keyboard_hides_hover: bool,
     redraws_views_alone: bool,
+    press_moves_focus: bool,
     touch_gestures: TouchGestureRecognizer,
     /// The touches a listener claimed (`claim_touch`), and whether the
     /// recognizer has let go of each yet.
@@ -2686,6 +2687,7 @@ impl Window {
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: true,
             redraws_views_alone: false,
+            press_moves_focus: true,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4332,6 +4334,16 @@ impl Window {
     /// ([`FocusHandle::within_focused`], `in_focus`).
     pub fn set_redraws_views_alone(&mut self, alone: bool) {
         self.redraws_views_alone = alone;
+    }
+
+    /// Sets whether a press on a focusable element focuses it, as it does by default. An app that
+    /// decides itself where a press puts the focus sets it to false.
+    pub fn set_press_moves_focus(&mut self, moves: bool) {
+        self.press_moves_focus = moves;
+    }
+
+    pub(crate) fn press_moves_focus(&self) -> bool {
+        self.press_moves_focus
     }
 
     /// Returns whether the last input event came from a touch screen.

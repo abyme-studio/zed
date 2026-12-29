@@ -2941,7 +2941,9 @@ impl Interactivity {
                     && hitbox.is_hovered(window)
                     && !window.default_prevented()
                 {
-                    window.focus(&focus_handle, cx);
+                    if window.press_moves_focus() {
+                        window.focus(&focus_handle, cx);
+                    }
                     // If there is a parent that is also focusable, prevent it
                     // from transferring focus because we already did so.
                     window.prevent_default();

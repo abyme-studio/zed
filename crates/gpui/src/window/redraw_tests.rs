@@ -596,6 +596,22 @@ fn a_press_draws_the_view_that_shows_it_or_none(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_press_moves_the_focus_unless_the_app_says_not(cx: &mut TestAppContext) {
+    for moves in [true, false] {
+        let page = page(cx, false);
+        cx.update_window(page.window, |_, window, _| {
+            window.set_press_moves_focus(moves)
+        })
+        .expect("window exists");
+        page.focus(cx, 0);
+        page.press(cx, 2);
+        page.release(cx, 2);
+        assert_eq!(page.red(cx), [if moves { 40. } else { 0. }]);
+        assert_eq!(page.each(cx, |field| field.clicks), [0, 0, 1, 0]);
+    }
+}
+
+#[gpui::test]
 fn a_press_draws_every_view_by_default(cx: &mut TestAppContext) {
     let page = page(cx, false);
     assert_eq!(page.drawn(cx, |cx| page.press(cx, 2)), [1, 1, 1, 1]);
