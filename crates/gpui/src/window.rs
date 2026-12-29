@@ -2668,6 +2668,16 @@ impl Window {
 pub struct DispatchEventResult {
     pub propagate: bool,
     pub default_prevented: bool,
+    /// For a [`ScrollEvent`]: whether, as it came, something under the pointer could scroll
+    /// further its way. Where nothing could, the platform may hand it to what is around the window.
+    pub had_room_to_scroll: bool,
+}
+
+/// Asks the scroll containers under the pointer whether one can scroll further by `delta`
+/// ([`Window::on_scroll_room`]).
+struct ScrollRoom {
+    delta: ScrollDelta,
+    found: Cell<bool>,
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
@@ -6610,6 +6620,28 @@ impl Window {
         )));
     }
 
+    /// Register what a scroll container on this node answers, until the next frame, when a
+    /// scroll by the given delta is about to come: whether it is under the pointer and can go
+    /// further that way. It scrolls nothing.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn on_scroll_room(
+        &mut self,
+        has_room: impl Fn(ScrollDelta, &mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        self.next_frame.mouse_listeners.push(Some(Box::new(
+            move |event: &dyn Any, _: DispatchPhase, window: &mut Window, cx: &mut App| {
+                if let Some(room) = event.downcast_ref::<ScrollRoom>()
+                    && has_room(room.delta, window, cx)
+                {
+                    room.found.set(true);
+                }
+            },
+        )));
+    }
+
     /// Register a key event listener on this node for the next frame. The type of event
     /// is determined by the first parameter of the given listener. When the next frame is rendered
     /// the listener will be cleared.
@@ -6911,6 +6943,10 @@ impl Window {
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
+        let had_room_to_scroll = match &event {
+            PlatformInput::Scroll(scroll) => self.has_room_to_scroll(scroll.delta, cx),
+            _ => false,
+        };
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -6944,6 +6980,7 @@ impl Window {
         DispatchEventResult {
             propagate: cx.propagate_event,
             default_prevented: self.default_prevented,
+            had_room_to_scroll,
         }
     }
 
@@ -7179,6 +7216,36 @@ impl Window {
                 window.schedule_touch_momentum_tick();
             }
         });
+    }
+
+    /// Whether something under the pointer can scroll further by `delta`, along the axis it
+    /// mostly goes: a swipe down that strays a pixel sideways is one down.
+    fn has_room_to_scroll(&mut self, delta: ScrollDelta, cx: &mut App) -> bool {
+        let mostly = |x: f32, y: f32| if x.abs() > y.abs() { (x, 0.) } else { (0., y) };
+        let delta = match delta {
+            ScrollDelta::Pixels(delta) => {
+                let (x, y) = mostly(f32::from(delta.x), f32::from(delta.y));
+                ScrollDelta::Pixels(point(px(x), px(y)))
+            }
+            ScrollDelta::Lines(delta) => {
+                let (x, y) = mostly(delta.x, delta.y);
+                ScrollDelta::Lines(point(x, y))
+            }
+        };
+        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let room = ScrollRoom {
+            delta,
+            found: Cell::new(false),
+        };
+        let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
+        for listener in mouse_listeners.iter_mut().rev().flatten() {
+            listener(&room, DispatchPhase::Bubble, self, cx);
+            if room.found.get() {
+                break;
+            }
+        }
+        self.rendered_frame.mouse_listeners = mouse_listeners;
+        room.found.get()
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {

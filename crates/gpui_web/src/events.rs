@@ -754,7 +754,11 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_non_passive("wheel", move |event: JsValue| {
             let event: web_sys::WheelEvent = event.unchecked_into();
-            event.prevent_default();
+            // The page around scrolls by the turns this one goes on from, and
+            // the browser asks no more whose they are.
+            if !event.cancelable() {
+                return;
+            }
 
             let mouse_event: &web_sys::MouseEvent = event.as_ref();
             let position = mouse_position_in_element(mouse_event);
@@ -775,14 +779,93 @@ impl WebWindowInner {
                 current_state.modifiers = modifiers;
             }
 
-            this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+            let result = this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
                 position,
                 delta,
                 modifiers,
                 touch_phase: TouchPhase::Moved,
                 source: ScrollSource::Pointer,
             }));
+            // A turn with Control or Command held zooms the page, which the
+            // window never lets it.
+            let is_left_over = !modifiers.control
+                && !modifiers.platform
+                && result.is_some_and(|result| {
+                    result.propagate && !result.default_prevented && !result.had_room_to_scroll
+                });
+            if !(is_left_over && this.page_can_scroll(event.delta_x(), event.delta_y())) {
+                event.prevent_default();
+            }
         })
+    }
+
+    /// Whether the page around the canvas can scroll further by a turn of the
+    /// wheel. Where it cannot, the turn is kept from the browser: it would
+    /// bounce the page at its end, or go back in history by a sideways swipe.
+    fn page_can_scroll(&self, delta_x: f64, delta_y: f64) -> bool {
+        // What a page around in another frame can do is the browser's to say.
+        if let Ok(Some(parent)) = self.browser_window.parent()
+            && parent != self.browser_window
+        {
+            return true;
+        }
+        let Some(root) = self
+            .browser_window
+            .document()
+            .and_then(|document| document.document_element())
+        else {
+            return false;
+        };
+        let sideways = delta_x.abs() > delta_y.abs();
+        let style_of = |element: &web_sys::Element, property: &str| {
+            self.browser_window
+                .get_computed_style(element)
+                .ok()
+                .flatten()
+                .and_then(|style| style.get_property_value(property).ok())
+                .unwrap_or_default()
+        };
+        let overflow_of = |element: &web_sys::Element| {
+            style_of(element, if sideways { "overflow-x" } else { "overflow-y" })
+        };
+        let has_room = |element: &web_sys::Element| {
+            let (delta, at, max) = if sideways {
+                let max = element.scroll_width() - element.client_width();
+                (delta_x, element.scroll_left(), max)
+            } else {
+                let max = element.scroll_height() - element.client_height();
+                (delta_y, element.scroll_top(), max)
+            };
+            // Right to left, an element scrolls from 0 down to `-max`.
+            let at = if sideways && style_of(element, "direction") == "rtl" {
+                at + max
+            } else {
+                at
+            };
+            if delta > 0. { at < max } else { at > 0 }
+        };
+        let mut around = self.canvas.parent_element();
+        while let Some(element) = around {
+            if element == root {
+                break;
+            }
+            if matches!(overflow_of(&element).as_str(), "auto" | "scroll") && has_room(&element) {
+                return true;
+            }
+            around = element.parent_element();
+        }
+        // The browser window scrolls by its root's overflow, or by its body's
+        // where the root says none.
+        let overflow = match overflow_of(&root).as_str() {
+            "visible" => root
+                .query_selector("body")
+                .ok()
+                .flatten()
+                .map(|body| overflow_of(&body))
+                .unwrap_or_default(),
+            overflow => overflow.to_string(),
+        };
+        !matches!(overflow.as_str(), "hidden" | "clip") && has_room(&root)
     }
 
     fn register_context_menu(self: &Rc<Self>) -> EventListenerHandle {

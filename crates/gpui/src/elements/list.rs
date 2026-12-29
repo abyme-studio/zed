@@ -933,6 +933,19 @@ impl StateInner {
         cx.notify(current_view);
     }
 
+    /// Whether a scroll by `delta_y` would move a list `height` high.
+    fn has_room(&self, height: Pixels, delta_y: Pixels) -> bool {
+        if self.reset || delta_y == px(0.) {
+            return false;
+        }
+        let scroll_top = self.scroll_top(&self.logical_scroll_top());
+        if delta_y > px(0.) {
+            return scroll_top > px(0.);
+        }
+        let padding = self.last_padding.unwrap_or_default();
+        scroll_top < self.items.summary().height + padding.top + padding.bottom - height
+    }
+
     fn logical_scroll_top(&self) -> ListOffset {
         self.scroll_anchor
             .map(|anchor| anchor.position)
@@ -1646,6 +1659,16 @@ impl Element for List {
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
+        window.on_scroll_room({
+            let list_state = self.state.clone();
+            move |delta, window, _cx| {
+                hitbox_id.should_handle_scroll(window)
+                    && list_state
+                        .0
+                        .borrow()
+                        .has_room(height, delta.pixel_delta(px(20.)).y)
+            }
+        });
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_scroll_event(move |event, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox_id.should_handle_scroll(window) {

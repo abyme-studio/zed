@@ -3507,6 +3507,45 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let scrolled_to = move |offset: Point<Pixels>, delta: Point<Pixels>| {
+                let mut delta_x = match overflow.x {
+                    Overflow::Scroll if !delta.x.is_zero() => delta.x,
+                    Overflow::Scroll
+                        if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
+                    {
+                        delta.y
+                    }
+                    _ => Pixels::ZERO,
+                };
+                let mut delta_y = match overflow.y {
+                    Overflow::Scroll if !delta.y.is_zero() => delta.y,
+                    Overflow::Scroll
+                        if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                    {
+                        delta.x
+                    }
+                    _ => Pixels::ZERO,
+                };
+                if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
+                    if delta_x.abs() > delta_y.abs() {
+                        delta_y = Pixels::ZERO;
+                    } else {
+                        delta_x = Pixels::ZERO;
+                    }
+                }
+                point(
+                    (offset.x + delta_x).clamp(-scroll_max.x, px(0.)),
+                    (offset.y + delta_y).clamp(-scroll_max.y, px(0.)),
+                )
+            };
+            window.on_scroll_room({
+                let (hitbox, scroll_offset) = (hitbox.clone(), scroll_offset.clone());
+                move |delta, window, _cx| {
+                    let offset = *scroll_offset.borrow();
+                    hitbox.should_handle_scroll(window)
+                        && scrolled_to(offset, delta.pixel_delta(line_height)) != offset
+                }
+            });
             window.on_scroll_event(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3530,33 +3569,7 @@ impl Interactivity {
                         && delta.y.is_zero()
                         && !restrict_scroll_to_axis
                         && overflow.x != Overflow::Scroll;
-                    let mut delta_x = match overflow.x {
-                        Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
-                        {
-                            delta.y
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    let mut delta_y = match overflow.y {
-                        Overflow::Scroll if !delta.y.is_zero() => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
-                        {
-                            delta.x
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
-                        if delta_x.abs() > delta_y.abs() {
-                            delta_y = Pixels::ZERO;
-                        } else {
-                            delta_x = Pixels::ZERO;
-                        }
-                    }
-                    scroll_offset.y = (scroll_offset.y + delta_y).clamp(-scroll_max.y, px(0.));
-                    scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.x, px(0.));
+                    *scroll_offset = scrolled_to(old_scroll_offset, delta);
                     let moved = *scroll_offset - old_scroll_offset;
                     if !moved.is_zero() {
                         cx.notify(current_view);
@@ -6054,5 +6067,48 @@ mod tests {
         assert_eq!(nested.outer.offset().y, px(-40.));
 
         assert_eq!(nested.outer_saw.get(), 3);
+    }
+
+    #[gpui::test]
+    fn a_scroll_says_whether_anything_had_room_for_it(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let nested = NestedScroll::new();
+        nested.draw(cx);
+        let had_room = |cx: &mut VisualTestContext, delta: ScrollDelta| {
+            let event = ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta,
+                ..Default::default()
+            };
+            cx.update(|window, cx| {
+                window
+                    .dispatch_event(crate::PlatformInput::Scroll(event), cx)
+                    .had_room_to_scroll
+            })
+        };
+        let pixels = |x: f32, y: f32| ScrollDelta::Pixels(point(px(x), px(y)));
+
+        assert!(!had_room(cx, pixels(0., 30.)));
+        assert!(!had_room(cx, ScrollDelta::Lines(point(0., 1.))));
+        assert!(had_room(cx, pixels(0., -1000.)));
+        assert_eq!(nested.outer.offset().y, px(-150.));
+        assert!(!had_room(cx, pixels(0., -30.)));
+        assert!(!had_room(cx, ScrollDelta::Lines(point(0., -1.))));
+        assert!(had_room(cx, pixels(0., 10.)));
+
+        let list = crate::ListState::new(4, crate::ListAlignment::Top, px(200.));
+        let state = list.clone();
+        draw_view(cx, move |_, _| {
+            crate::list(state.clone(), |_, _, _| {
+                div().w_full().h(px(50.)).into_any_element()
+            })
+            .size_full()
+            .into_any_element()
+        });
+        assert!(!had_room(cx, pixels(0., 30.)));
+        assert!(!had_room(cx, pixels(-30., -1.)));
+        assert!(had_room(cx, pixels(0., -1000.)));
+        assert!(!had_room(cx, pixels(0., -30.)));
+        assert!(had_room(cx, pixels(0., 30.)));
     }
 }
