@@ -98,6 +98,10 @@ pub(crate) struct WebWindowInner {
     /// The `code` of each key held down that the input method used: its
     /// keyup goes nowhere either.
     pub(crate) taken_keys: RefCell<Vec<String>>,
+    /// The modifiers held with an Enter left to `beforeinput`, until that comes
+    /// or the key is let go. The event names none, and its input type does not
+    /// say: a plain Enter in a textarea may be an "insertLineBreak" too.
+    pub(crate) enter_modifiers: Cell<Option<Modifiers>>,
     /// Set while `show_virtual_keyboard` blur/focus-cycles the hidden input.
     /// The cycle is a keyboard-visibility hint, not a real activity change;
     /// letting the focus/blur listeners report it would re-enter GPUI
@@ -264,6 +268,7 @@ impl WebWindow {
             composition_emptied: Cell::new(false),
             input_method_wrote: Cell::new(false),
             taken_keys: RefCell::default(),
+            enter_modifiers: Cell::new(None),
             suppress_focus_status_events: Cell::new(false),
             gesture_start_visual_viewport_height: Cell::new(0.0),
             touch_tap_candidate: Cell::new(None),

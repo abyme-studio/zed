@@ -900,6 +900,7 @@ impl WebWindowInner {
         self.listen_input("keydown", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
             this.was_used.set(true);
+            this.enter_modifiers.set(None);
 
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
             let capslock = capslock_from_keyboard_event(&event);
@@ -935,6 +936,9 @@ impl WebWindowInner {
                 && !modifiers.alt
                 && (key_char.is_some() || matches!(key.as_str(), "backspace" | "delete" | "enter"))
             {
+                if key == "enter" {
+                    this.enter_modifiers.set(Some(modifiers));
+                }
                 return;
             }
 
@@ -1006,6 +1010,7 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_input("keyup", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
+            this.enter_modifiers.set(None);
 
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
             let capslock = capslock_from_keyboard_event(&event);
@@ -1217,7 +1222,10 @@ impl WebWindowInner {
                 // letting it mutate the element.
                 "insertLineBreak" | "insertParagraph" => {
                     event.prevent_default();
-                    this.dispatch_synthetic_keystroke("enter", Modifiers::default());
+                    // A keyboard on the screen sends no key, or one that says
+                    // nothing, and holds no modifiers.
+                    let modifiers = this.enter_modifiers.take().unwrap_or_default();
+                    this.dispatch_synthetic_keystroke("enter", modifiers);
                     this.schedule_ime_mirror_sync();
                 }
                 // Everything else (insertText, deleteContent*, autocorrect's
