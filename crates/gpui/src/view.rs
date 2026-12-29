@@ -4,9 +4,9 @@ use crate::{
     IntoElement, LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, ReuseMove, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
-use crate::{Empty, Window};
+use crate::{ElementStateBox, Empty, Window};
 use anyhow::Result;
-use collections::FxHashSet;
+use collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},
@@ -326,6 +326,79 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+}
+
+impl Window {
+    /// Keeps the cached views inside one that was reused whole: what they recorded was copied with
+    /// it, from `range` to `to`, so each of their ranges is as far from there. Without it they index
+    /// a frame that is gone, and all are drawn again once the view around them is.
+    ///
+    /// Nothing is kept where the copy is not as long as what it was made from.
+    pub(crate) fn carry_prepainted_views(
+        &mut self,
+        range: &Range<PrepaintStateIndex>,
+        to: &PrepaintStateIndex,
+    ) {
+        if self.prepaint_index() != range.end.carried(&range.start, to) {
+            return;
+        }
+        let frame = self.frames_drawn;
+        let next_scene = &mut self.next_frame.scene;
+        let drawn = &mut self.rendered_frame;
+        let accessed = range.start.accessed_element_states()..range.end.accessed_element_states();
+        for key in &drawn.accessed_element_states[accessed] {
+            let Some(state) = view_state(&mut drawn.element_states, key) else {
+                continue;
+            };
+            if state.prepaint_frame + 1 != frame || state.paint_frame + 1 != frame {
+                continue;
+            }
+            let was = &state.prepaint_range;
+            state.prepaint_range =
+                was.start.carried(&range.start, to)..was.end.carried(&range.start, to);
+            state.prepaint_frame = frame;
+            state.paint_move = None;
+            let mask = &mut state.cache_key.content_mask;
+            mask.outer = next_scene.carry_clip(&drawn.scene, mask.outer);
+        }
+    }
+
+    /// [`Self::carry_prepainted_views`], for what they painted.
+    pub(crate) fn carry_painted_views(&mut self, range: &Range<PaintIndex>, to: &PaintIndex) {
+        if self.paint_index() != range.end.carried(&range.start, to) {
+            return;
+        }
+        let frame = self.frames_drawn;
+        let drawn = &mut self.rendered_frame;
+        let accessed = range.start.accessed_element_states()..range.end.accessed_element_states();
+        for key in &drawn.accessed_element_states[accessed] {
+            let Some(state) = view_state(&mut drawn.element_states, key) else {
+                continue;
+            };
+            if state.prepaint_frame != frame || state.paint_frame + 1 != frame {
+                continue;
+            }
+            let was = &state.paint_range;
+            state.paint_range =
+                was.start.carried(&range.start, to)..was.end.carried(&range.start, to);
+            state.paint_frame = frame;
+        }
+    }
+}
+
+/// The state of the cached view at `key`, when it is one's.
+fn view_state<'a>(
+    states: &'a mut FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
+    key: &(GlobalElementId, TypeId),
+) -> Option<&'a mut ViewElementState> {
+    if key.1 != TypeId::of::<ViewElementState>() {
+        return None;
+    }
+    states
+        .get_mut(key)?
+        .inner
+        .downcast_mut::<Option<ViewElementState>>()?
+        .as_mut()
 }
 
 struct ViewElementCacheKey {

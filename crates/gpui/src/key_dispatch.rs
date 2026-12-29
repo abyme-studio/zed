@@ -585,6 +585,18 @@ impl DispatchTree {
         focus_path
     }
 
+    /// The views around the element with `focus`, from its own outwards; `None` when this tree has
+    /// no such element.
+    pub fn view_path_of_focus_reversed(
+        &self,
+        focus: FocusId,
+    ) -> Option<impl Iterator<Item = EntityId>> {
+        let node_id = self.focusable_node_id(focus)?;
+        let mut path = self.dispatch_path(node_id);
+        path.reverse();
+        Some(path.into_iter().filter_map(|id| self.node(id).view_id))
+    }
+
     pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
         let current_node_id = self.view_node_ids.get(&view_id).copied();
 

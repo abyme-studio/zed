@@ -71,6 +71,8 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod native_view;
 mod prompts;
+#[cfg(test)]
+mod redraw_tests;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
@@ -1071,7 +1073,7 @@ pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
-    accessed_element_states: Vec<(GlobalElementId, TypeId)>,
+    pub(crate) accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
@@ -1101,7 +1103,7 @@ pub(crate) struct ReuseMove {
     pub(crate) outer: ContentMask<Pixels>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
     tooltips_index: usize,
@@ -1112,7 +1114,7 @@ pub(crate) struct PrepaintStateIndex {
     a11y_node_index: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
@@ -1123,6 +1125,60 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+}
+
+impl PrepaintStateIndex {
+    pub(crate) fn accessed_element_states(&self) -> usize {
+        self.accessed_element_states_index
+    }
+
+    /// Where this index is once what follows `from` was copied to `to`.
+    pub(crate) fn carried(&self, from: &Self, to: &Self) -> Self {
+        Self {
+            hitboxes_index: self.hitboxes_index - from.hitboxes_index + to.hitboxes_index,
+            tooltips_index: self.tooltips_index - from.tooltips_index + to.tooltips_index,
+            deferred_draws_index: self.deferred_draws_index - from.deferred_draws_index
+                + to.deferred_draws_index,
+            dispatch_tree_index: self.dispatch_tree_index - from.dispatch_tree_index
+                + to.dispatch_tree_index,
+            accessed_element_states_index: self.accessed_element_states_index
+                - from.accessed_element_states_index
+                + to.accessed_element_states_index,
+            line_layout_index: self
+                .line_layout_index
+                .carried(&from.line_layout_index, &to.line_layout_index),
+            a11y_node_index: self.a11y_node_index - from.a11y_node_index + to.a11y_node_index,
+        }
+    }
+}
+
+impl PaintIndex {
+    pub(crate) fn accessed_element_states(&self) -> usize {
+        self.accessed_element_states_index
+    }
+
+    /// Where this index is once what follows `from` was copied to `to`.
+    pub(crate) fn carried(&self, from: &Self, to: &Self) -> Self {
+        Self {
+            scene_index: self.scene_index - from.scene_index + to.scene_index,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.debug_bounds_index - from.debug_bounds_index
+                + to.debug_bounds_index,
+            mouse_listeners_index: self.mouse_listeners_index - from.mouse_listeners_index
+                + to.mouse_listeners_index,
+            input_handlers_index: self.input_handlers_index - from.input_handlers_index
+                + to.input_handlers_index,
+            cursor_styles_index: self.cursor_styles_index - from.cursor_styles_index
+                + to.cursor_styles_index,
+            accessed_element_states_index: self.accessed_element_states_index
+                - from.accessed_element_states_index
+                + to.accessed_element_states_index,
+            tab_handle_index: self.tab_handle_index - from.tab_handle_index + to.tab_handle_index,
+            line_layout_index: self
+                .line_layout_index
+                .carried(&from.line_layout_index, &to.line_layout_index),
+        }
+    }
 }
 
 impl Frame {
@@ -1347,6 +1403,7 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     keyboard_hides_hover: bool,
+    redraws_views_alone: bool,
     touch_gestures: TouchGestureRecognizer,
     /// The touches a listener claimed (`claim_touch`), and whether the
     /// recognizer has let go of each yet.
@@ -2628,6 +2685,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: true,
+            redraws_views_alone: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3073,12 +3131,12 @@ impl Window {
         }
 
         self.end_composition_before_focusing_native_view(handle.id, cx);
-        self.focus = Some(handle.id);
+        let previous = self.focus.replace(handle.id);
         self.sync_native_view_focus();
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.redraw_for_focus(previous);
     }
 
     /// Remove focus from all elements within this context's window.
@@ -3092,9 +3150,45 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
-        self.focus = None;
+        let previous = self.focus.take();
         self.sync_native_view_focus();
-        self.refresh();
+        self.redraw_for_focus(previous);
+    }
+
+    /// Draws what a move of the focus from `previous` changes: the whole window, or, where
+    /// [`Self::set_redraws_views_alone`] is on, the views around the element that lost the focus and
+    /// the one that has it. An element the last frame did not draw is in no view known here, so then
+    /// it is the whole window too.
+    fn redraw_for_focus(&mut self, previous: Option<FocusId>) {
+        if !self.redraws_views_alone {
+            return self.refresh();
+        }
+        if !self.invalidator.not_drawing() {
+            return;
+        }
+        let tree = &self.rendered_frame.dispatch_tree;
+        let mut views: SmallVec<[EntityId; 16]> = SmallVec::new();
+        for focus in [previous, self.focus].into_iter().flatten() {
+            let Some(path) = tree.view_path_of_focus_reversed(focus) else {
+                return self.refresh();
+            };
+            views.extend(path);
+        }
+        self.dirty_views.extend(views);
+        self.invalidator.set_dirty(true);
+    }
+
+    /// Draws what a change to the state of an element in `view` changes, as it is pressed and let
+    /// go: the whole window, or, where [`Self::set_redraws_views_alone`] is on, that view and those
+    /// around it, and then only when the element `shows` its state.
+    pub(crate) fn redraw_for_press(&mut self, view: EntityId, shows: bool) {
+        if !self.redraws_views_alone {
+            return self.refresh();
+        }
+        if shows && self.invalidator.not_drawing() {
+            self.mark_view_dirty(view);
+            self.invalidator.set_dirty(true);
+        }
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -4228,6 +4322,18 @@ impl Window {
         self.keyboard_hides_hover = hides;
     }
 
+    /// Sets whether a move of the focus, and a press on an element, draw again only the cached views
+    /// they change. By default they draw every view of the window again, which costs an app of many
+    /// small views a whole window at each press. A cached view inside one that is reused whole is
+    /// then reused again too, once the one around it is drawn.
+    ///
+    /// An app that turns it on notifies each view that asks for the focus outside the views around
+    /// the focused element: one beside them, or one inside the focused element
+    /// ([`FocusHandle::within_focused`], `in_focus`).
+    pub fn set_redraws_views_alone(&mut self, alone: bool) {
+        self.redraws_views_alone = alone;
+    }
+
     /// Returns whether the last input event came from a touch screen.
     pub fn last_input_was_touch(&self) -> bool {
         self.last_input_modality == InputModality::Touch
@@ -4383,7 +4489,7 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
-            self.refresh();
+            self.redraw_for_focus(focus_before_listeners);
         }
         self.needs_present.set(true);
         // A new scene is tried at once, however the last one failed.
@@ -4910,6 +5016,7 @@ impl Window {
         range: Range<PrepaintStateIndex>,
         moved: Option<&ReuseMove>,
     ) {
+        let carried_from = self.prepaint_index();
         let hitboxes =
             &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
         match moved {
@@ -4945,7 +5052,9 @@ impl Window {
                 .map(|(id, type_id)| (id.clone(), *type_id)),
         );
         self.text_system
-            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+            .reuse_layouts(
+                range.start.line_layout_index.clone()..range.end.line_layout_index.clone(),
+            );
 
         let reused_subtree = self.next_frame.dispatch_tree.reuse_subtree(
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
@@ -4983,6 +5092,10 @@ impl Window {
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                 }),
         );
+
+        if moved.is_none() && self.redraws_views_alone {
+            self.carry_prepainted_views(&range, &carried_from);
+        }
     }
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
@@ -5008,6 +5121,7 @@ impl Window {
     /// move. A mouse listener is a closure: one that kept its element's bounds, rather than asking
     /// its hitbox, still reads where the element was.
     pub(crate) fn reuse_paint_at(&mut self, range: Range<PaintIndex>, moved: Option<&ReuseMove>) {
+        let carried_from = self.paint_index();
         let delta = moved.map_or(Point::default(), |moved| moved.delta);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
@@ -5047,7 +5161,9 @@ impl Window {
         );
 
         self.text_system
-            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+            .reuse_layouts(
+                range.start.line_layout_index.clone()..range.end.line_layout_index.clone(),
+            );
         let scenes = range.start.scene_index..range.end.scene_index;
         match moved {
             None => self.next_frame.scene.replay(scenes, &self.rendered_frame.scene),
@@ -5060,6 +5176,10 @@ impl Window {
                     &moved.outer.scale(scale),
                 );
             }
+        }
+
+        if moved.is_none() && self.redraws_views_alone {
+            self.carry_painted_views(&range, &carried_from);
         }
     }
 
