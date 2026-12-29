@@ -1,3 +1,4 @@
+use crate::dispatcher::when_idle;
 use crate::display::WebDisplay;
 use crate::events::{
     ClickState, EventListenerHandle, TouchIds, WebEventListeners, is_mac_platform,
@@ -122,6 +123,9 @@ pub(crate) struct WebWindowInner {
     /// Whether the window was pressed or typed in: from then on it moves the
     /// page's focus as its own content asks.
     pub(crate) was_used: Cell<bool>,
+    /// Whether the renderer's pipelines that no frame has asked for are still to be made, once a
+    /// frame has been drawn.
+    pipelines_to_make: Cell<bool>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     raf_id: Cell<Option<i32>>,
@@ -273,6 +277,7 @@ impl WebWindow {
             gesture_start_visual_viewport_height: Cell::new(0.0),
             touch_tap_candidate: Cell::new(None),
             was_used: Cell::new(false),
+            pipelines_to_make: Cell::new(true),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             raf_id: Cell::new(None),
@@ -460,6 +465,19 @@ impl WebWindowInner {
     fn may_take_focus(&self) -> bool {
         self.was_used.get()
             || !page_focus_is_elsewhere(&self.browser_window, &self.canvas, &self.ime_mirror)
+    }
+
+    /// Makes the pipelines no frame has asked for, one each time the browser is idle: one can take
+    /// 100 ms, and a frame that needs one that is not made yet makes it itself.
+    fn make_pipelines_when_idle(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        when_idle(&self.browser_window, move || {
+            if let Some(this) = this.upgrade()
+                && this.state.borrow().renderer.make_next_pipeline()
+            {
+                this.make_pipelines_when_idle();
+            }
+        });
     }
 
     fn sample_viewport(&self) -> bool {
@@ -1040,6 +1058,7 @@ impl PlatformWindow for WebWindow {
             state
                 .renderer
                 .update_transparency(background != WindowBackgroundAppearance::Opaque);
+            self.inner.pipelines_to_make.set(true);
         }
         self.inner.wake_frame_loop();
     }
@@ -1147,6 +1166,9 @@ impl PlatformWindow for WebWindow {
         }
 
         if self.inner.state.borrow_mut().renderer.draw(scene) {
+            if self.inner.pipelines_to_make.take() {
+                self.inner.make_pipelines_when_idle();
+            }
             gpui::DrawOutcome::Presented
         } else {
             gpui::DrawOutcome::Failed

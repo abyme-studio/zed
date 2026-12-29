@@ -405,6 +405,22 @@ fn idle_callback_supported(window: &web_sys::Window) -> bool {
     })
 }
 
+/// Calls `work` once, when the browser has nothing better to do.
+pub(crate) fn when_idle(window: &web_sys::Window, work: impl FnOnce() + 'static) {
+    let callback = Closure::once_into_js(work);
+    let callback: &js_sys::Function = callback.unchecked_ref();
+    let result = if idle_callback_supported(window) {
+        window.request_idle_callback(callback).map(drop)
+    } else {
+        window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0)
+            .map(drop)
+    };
+    if let Err(error) = result {
+        log::error!("scheduling idle work failed: {error:?}");
+    }
+}
+
 fn schedule_runnable(window: &web_sys::Window, runnable: RunnableVariant, priority: Priority) {
     let callback = Closure::once_into_js(move || {
         runnable.run();
