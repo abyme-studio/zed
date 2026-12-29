@@ -22,6 +22,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 use wasm_bindgen::prelude::*;
 
@@ -227,9 +228,37 @@ impl WebPlatform {
     }
 }
 
+/// How long a browser may take to give a WebGPU device. One can leave the question unanswered,
+/// with no error, and the window would stay blank for ever.
+const WEBGPU_ANSWER_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// The WebGPU context for `canvas`, or an error when the browser has not given one in time.
+async fn webgpu_in_time(
+    canvas: &web_sys::HtmlCanvasElement,
+    executor: &BackgroundExecutor,
+) -> anyhow::Result<PreparedWebGraphics> {
+    let context = async {
+        anyhow::ensure!(
+            wgpu::util::is_browser_webgpu_supported().await,
+            "browser WebGPU probe did not return a usable adapter"
+        );
+        WgpuContext::new_web(canvas, WebBackendPreference::WebGpu).await
+    };
+    let timeout = executor.timer(WEBGPU_ANSWER_TIMEOUT);
+    futures::pin_mut!(context, timeout);
+    match futures::future::select(context, timeout).await {
+        futures::future::Either::Left((context, _)) => context,
+        futures::future::Either::Right(_) => Err(anyhow::anyhow!(
+            "the browser gave no WebGPU device in {} ms",
+            WEBGPU_ANSWER_TIMEOUT.as_millis()
+        )),
+    }
+}
+
 async fn initialize_graphics(
     browser_window: &web_sys::Window,
     preference: WebBackendPreference,
+    executor: &BackgroundExecutor,
 ) -> anyhow::Result<(
     web_sys::HtmlCanvasElement,
     WgpuContext,
@@ -244,14 +273,7 @@ async fn initialize_graphics(
     match preference {
         WebBackendPreference::Auto => {
             let webgpu_canvas = WebWindow::prepare_canvas(browser_window)?;
-            let webgpu_result = if wgpu::util::is_browser_webgpu_supported().await {
-                WgpuContext::new_web(&webgpu_canvas, WebBackendPreference::WebGpu).await
-            } else {
-                Err(anyhow::anyhow!(
-                    "browser WebGPU probe did not return a usable adapter"
-                ))
-            };
-            match webgpu_result {
+            match webgpu_in_time(&webgpu_canvas, executor).await {
                 Ok(PreparedWebGraphics { context, surface }) => {
                     return Ok((webgpu_canvas, context, surface));
                 }
@@ -294,7 +316,12 @@ async fn initialize_graphics(
                 "WebGL2"
             };
             let canvas = WebWindow::prepare_canvas(browser_window)?;
-            match WgpuContext::new_web(&canvas, preference).await {
+            let prepared = if preference == WebBackendPreference::WebGpu {
+                webgpu_in_time(&canvas, executor).await
+            } else {
+                WgpuContext::new_web(&canvas, preference).await
+            };
+            match prepared {
                 Ok(PreparedWebGraphics { context, surface }) => Ok((canvas, context, surface)),
                 Err(error) => {
                     let canvas: &web_sys::Element = canvas.as_ref();
@@ -337,8 +364,9 @@ impl Platform for WebPlatform {
         let window_lifecycle = self.window_lifecycle.clone();
         let browser_window = self.browser_window.clone();
         let backend_preference = self.backend_preference;
+        let executor = self.background_executor.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match initialize_graphics(&browser_window, backend_preference).await {
+            match initialize_graphics(&browser_window, backend_preference, &executor).await {
                 Ok((canvas, context, surface)) => {
                     log::info!(
                         "Browser graphics initialized successfully with {:?}",
@@ -350,7 +378,10 @@ impl Platform for WebPlatform {
                 }
                 Err(error) => {
                     window_lifecycle.set(WebWindowLifecycle::Unavailable);
-                    log::error!("Failed to initialize browser graphics: {error:#}");
+                    // Said to the console itself: an application may have set up no logger.
+                    web_sys::console::error_1(
+                        &format!("Failed to initialize browser graphics: {error:#}").into(),
+                    );
                     show_graphics_unavailable_message(&browser_window, &error);
                     notify_graphics_unavailable(&browser_window, &error);
                 }
