@@ -323,6 +323,9 @@ struct ViewElementState {
     /// How this frame's prepaint reused the view at another origin, for its paint to replay the
     /// same way; `None` when it was reused where it was, or drawn again.
     paint_move: Option<ReuseMove>,
+    /// The mask the view was painted under. Its corners are round where a box around it is, which
+    /// prepaint's, in `cache_key`, does not say.
+    paint_mask: ContentMask<Pixels>,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
@@ -671,6 +674,7 @@ fn prepaint_view(
                         prepaint_frame: window.frames_drawn,
                         paint_frame: 0,
                         paint_move: None,
+                        paint_mask: ContentMask::default(),
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
@@ -769,8 +773,12 @@ fn paint_view(
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.filter = filter;
                         element_state.paint_move = None;
+                        element_state.paint_mask = window.content_mask();
                     } else {
-                        let moved = element_state.paint_move.take();
+                        let moved = element_state.paint_move.take().map(|moved| ReuseMove {
+                            outer: element_state.paint_mask,
+                            ..moved
+                        });
                         window.reuse_paint_at(element_state.paint_range.clone(), moved.as_ref());
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits()
                             || element_state.cache_key.filter != filter

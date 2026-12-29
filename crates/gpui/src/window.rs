@@ -12949,6 +12949,80 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_moved_inside_a_round_clip_leaves_the_clip_where_it_is(cx: &mut TestAppContext) {
+        struct Row {
+            renders: usize,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::rgb(0xff0000))
+            }
+        }
+
+        struct Root {
+            top: Pixels,
+            row: crate::Entity<Row>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let row = self
+                    .row
+                    .clone()
+                    .cached(crate::StyleRefinement::default().w(px(100.)).h(px(20.)));
+                let row = div().absolute().top(self.top).child(row);
+                let mut rows = div().relative().size_full().child(row).into_any_element();
+                crate::canvas(
+                    |bounds, window, cx| {
+                        rows.layout_as_root(bounds.size.into(), window, cx);
+                        rows.prepaint_at(bounds.origin, window, cx);
+                        rows
+                    },
+                    // The clip is round as it is painted, and prepaint is not told.
+                    |bounds, mut rows, window, cx| {
+                        let mask = ContentMask::rounded(bounds, crate::Corners::all(px(8.)));
+                        window.with_content_mask(Some(mask), |window| rows.paint(window, cx));
+                    },
+                )
+                .size(px(200.))
+            }
+        }
+
+        let row = cx.new(|_| Row { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            top: px(40.),
+            row: row.clone(),
+        });
+        let quad = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| {
+                    let quads = &window.rendered_frame.scene.quads;
+                    let red = quads.iter().find(|q| q.background == crate::rgb(0xff0000).into());
+                    let red = red.expect("the row's quad");
+                    (red.bounds.origin.y, red.content_mask)
+                })
+                .expect("window exists")
+        };
+        let (y, clip) = quad(cx);
+        assert_ne!(clip.corner_radii, Default::default());
+        for top in [70., 20., 90.] {
+            window
+                .update(cx, |root, _, cx| {
+                    root.top = px(top);
+                    cx.notify();
+                })
+                .expect("window exists");
+            let (now, now_under) = quad(cx);
+            assert_ne!(now, y);
+            assert_eq!(now_under, clip, "the clip stays put with the row at {top}");
+        }
+        assert_eq!(cx.read(|cx| row.read(cx).renders), 1, "the row is reused");
+    }
+
+    #[gpui::test]
     fn cached_view_follows_inherited_opacity(cx: &mut TestAppContext) {
         struct Child {
             renders: usize,
