@@ -48,9 +48,15 @@ impl DisplayLinkTarget {
 /// Unlike `CAMetalDisplayLink`, `CADisplayLink` only paces frames: the renderer
 /// acquires drawables from `CAMetalLayer` and presents them immediately instead
 /// of queuing them for a `targetPresentationTimestamp` several refreshes ahead.
+///
+/// The system may call back into the owner from any call on the link, so none is
+/// made while `link` is borrowed.
 pub struct DisplayLink {
-    link: Retained<CADisplayLink>,
+    /// `None` while a new link is being created, and once invalidated.
+    link: RefCell<Option<Retained<CADisplayLink>>>,
     target: Retained<DisplayLinkTarget>,
+    /// What the owner last asked for, which a new link takes up.
+    paused: Cell<bool>,
     invalidated: Cell<bool>,
     _main_thread: MainThreadMarker,
 }
@@ -82,38 +88,46 @@ impl DisplayLink {
         create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
         callback: impl Fn() + 'static,
     ) -> Self {
-        let target = DisplayLinkTarget::new(main_thread, callback);
-        let link = Self::attach(&target, paused, create);
-        Self {
-            link,
-            target,
+        let this = Self {
+            link: RefCell::new(None),
+            target: DisplayLinkTarget::new(main_thread, callback),
+            paused: Cell::new(paused),
             invalidated: Cell::new(false),
             _main_thread: main_thread,
-        }
+        };
+        this.attach(create);
+        this
     }
 
-    fn attach(
-        target: &DisplayLinkTarget,
-        paused: bool,
-        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
-    ) -> Retained<CADisplayLink> {
-        let link = create(target, sel!(displayLinkFired:));
-        link.setPaused(paused);
+    fn attach(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        let link = create(&self.target, sel!(displayLinkFired:));
+        if self.is_invalidated() {
+            link.invalidate();
+            return;
+        }
+        let replaced = self.link.replace(Some(link.clone()));
+        // Read only now: a wake or a stop during `create` counts.
+        link.setPaused(self.paused.get());
         // SAFETY: `DisplayLinkTarget` is main-thread-only, so this runs on the
         // main thread, and the main run loop outlives the link.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        link
+        // Set only if `create` itself recreated the link.
+        if let Some(replaced) = replaced {
+            replaced.invalidate();
+        }
     }
 
     /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
     /// callback and paused state. Does nothing once invalidated.
-    pub fn recreate(&mut self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+    pub fn recreate(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
         if self.is_invalidated() {
             return;
         }
-        let paused = self.is_paused();
-        self.link.invalidate();
-        self.link = Self::attach(&self.target, paused, create);
+        let old = self.link.take();
+        if let Some(old) = old {
+            old.invalidate();
+        }
+        self.attach(create);
     }
 
     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
@@ -130,16 +144,23 @@ impl DisplayLink {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.link.setPaused(paused);
+        self.paused.set(paused);
+        let link = self.link.borrow().clone();
+        if let Some(link) = link {
+            link.setPaused(paused);
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.link.isPaused()
+        let link = self.link.borrow().clone();
+        link.map_or(self.paused.get(), |link| link.isPaused())
     }
 
     pub fn invalidate(&self) {
-        if !self.invalidated.replace(true) {
-            self.link.invalidate();
+        self.invalidated.set(true);
+        let link = self.link.take();
+        if let Some(link) = link {
+            link.invalidate();
         }
     }
 
@@ -204,7 +225,7 @@ impl FrameDemand {
 /// The link pauses after any tick in which GPUI neither presented nor asked for
 /// another frame, so an idle window receives no callbacks.
 pub struct DisplayLinkFrames {
-    link: RefCell<DisplayLink>,
+    link: DisplayLink,
     demand: FrameDemand,
 }
 
@@ -215,35 +236,36 @@ impl DisplayLinkFrames {
         callback: impl Fn() + 'static,
     ) -> Self {
         Self {
-            link: RefCell::new(DisplayLink::new_paused(main_thread, create, callback)),
+            link: DisplayLink::new_paused(main_thread, create, callback),
             demand: FrameDemand::default(),
         }
     }
 
     pub fn resume(&self) {
         self.demand.active.set(true);
-        self.link.borrow().set_paused(false);
+        self.link.set_paused(false);
     }
 
     pub fn stop(&self) {
         self.demand.stop();
-        self.link.borrow().set_paused(true);
+        self.link.set_paused(true);
     }
 
     pub fn invalidate(&self) {
         self.demand.stop();
-        self.link.borrow().invalidate();
+        self.link.invalidate();
     }
 
     /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
-    /// frame demand and paused state.
+    /// frame demand and paused state. A wake, a stop or an invalidation that
+    /// comes in while `create` runs holds for the new link.
     pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
-        self.link.borrow_mut().recreate(create);
+        self.link.recreate(create);
     }
 
     pub fn wake(&self) {
         if self.demand.wake() {
-            self.link.borrow().set_paused(false);
+            self.link.set_paused(false);
         }
     }
 
@@ -274,16 +296,16 @@ impl DisplayLinkFrames {
     pub fn end_frame(&self) -> bool {
         let pause = self.demand.should_pause_after_frame();
         if pause {
-            self.link.borrow().set_paused(true);
+            self.link.set_paused(true);
         }
         pause
     }
 
     pub fn debug_state(&self) -> DisplayLinkDebugState {
         DisplayLinkDebugState {
-            attached: !self.link.borrow().is_invalidated(),
+            attached: !self.link.is_invalidated(),
             active: self.demand.active.get(),
-            paused: self.link.borrow().is_paused(),
+            paused: self.link.is_paused(),
             woken: self.demand.woken.get(),
         }
     }
