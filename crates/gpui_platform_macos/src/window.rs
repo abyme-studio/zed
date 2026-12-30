@@ -3301,6 +3301,11 @@ fn should_send_key_to_ime_first(
     if modifiers.control || modifiers.function {
         return false;
     }
+    if keystroke.key == "enter" && modifiers == Modifiers::alt() {
+        // Korean opens its list of Hanja with it, for a syllable it has written as text and not
+        // marked. An input method with no use for it gives it back as a command, as an arrow.
+        return prefers_ime(None);
+    }
 
     match keystroke.key_char.as_deref() {
         // A candidate menu can use arrows or Esc even without marked text.
@@ -4912,6 +4917,9 @@ mod tests {
             ("l", Some("l"), false, Some(true), true),
             ("l", Some("l"), false, Some(false), false),
             ("left", None, false, None, true),
+            ("alt-enter", Some("\n"), false, Some(true), true),
+            ("alt-enter", Some("\n"), false, Some(false), false),
+            ("enter", Some("\n"), false, None, false),
             ("cmd-l", None, false, None, false),
             ("cmd-l", None, true, None, false),
             ("ctrl-l", None, true, None, true),
@@ -4919,7 +4927,8 @@ mod tests {
             let mut keystroke = Keystroke::parse(key).expect("valid key");
             keystroke.key_char = character.map(str::to_owned);
             let result = should_send_key_to_ime_first(&keystroke, is_composing, |shortcut| {
-                assert_eq!(shortcut, key.starts_with("alt-").then_some(&keystroke));
+                let is_shortcut = key.starts_with("alt-") && key != "alt-enter";
+                assert_eq!(shortcut, is_shortcut.then_some(&keystroke));
                 preference.expect("no lookup expected for this key")
             });
             assert_eq!(
