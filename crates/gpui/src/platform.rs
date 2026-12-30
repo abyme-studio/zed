@@ -1692,6 +1692,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // endregion: Wayland
 
+    /// Renders a scene of `size` to a texture of its own and returns its pixels, presenting nothing
+    /// ([`Window::draw_to_image`]).
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn draw_scene_to_image(
+        &self,
+        _scene: &Scene,
+        _size: Size<DevicePixels>,
+    ) -> Result<crate::BgraImage> {
+        anyhow::bail!("this platform cannot draw a scene to an image")
+    }
+
     // region: Testing
 
     /// Renders the given scene to a texture and returns the pixel data as a BGRA image.

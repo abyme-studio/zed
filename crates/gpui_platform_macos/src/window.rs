@@ -2725,6 +2725,15 @@ impl PlatformWindow for MacWindow {
         NSBeep()
     }
 
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn draw_scene_to_image(
+        &self,
+        scene: &gpui::Scene,
+        size: Size<gpui::DevicePixels>,
+    ) -> Result<gpui::BgraImage> {
+        self.0.lock().renderer.render_scene_to_image(scene, size)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &gpui::Scene) -> Result<gpui::BgraImage> {
         let mut this = self.0.lock();
