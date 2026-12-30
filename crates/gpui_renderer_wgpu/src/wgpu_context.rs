@@ -428,9 +428,13 @@ impl WgpuContext {
     async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
-        let dual_source_blending = adapter
-            .features()
-            .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        // Android draws no subpixel text, and Adreno's Vulkan driver fails to link the subpixel
+        // pipeline's dual-source shader. wgpu reports that as a lost device, and each recovery
+        // would build the pipeline and lose the device again.
+        let dual_source_blending = !cfg!(target_os = "android")
+            && adapter
+                .features()
+                .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
         let mut required_features = wgpu::Features::empty();
         // Lets benchmarks measure frames on the GPU when the adapter supports it.
@@ -441,7 +445,7 @@ impl WgpuContext {
         }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
-        } else {
+        } else if !cfg!(target_os = "android") {
             log::warn!(
                 "Dual-source blending not available on this GPU. \
                 Subpixel text antialiasing will be disabled."
