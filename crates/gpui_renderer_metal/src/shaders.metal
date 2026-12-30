@@ -1066,6 +1066,40 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                 clip_alpha(input.position.xy, input.clip, clips));
 }
 
+// 4:2:0 in video range: luma from 16 to 235 and chroma from 16 to 240 of 255, by
+// BT.709's matrix, which streams of that range are tagged with.
+fragment float4 video_surface_fragment(SurfaceFragmentInput input [[stage_in]],
+                                       constant Clip *clips
+                                       [[buffer(GlobalInputIndex_Clips)]],
+                                       texture2d<float> y_texture
+                                       [[texture(SurfaceInputIndex_YTexture)]],
+                                       texture2d<float> cb_cr_texture
+                                       [[texture(SurfaceInputIndex_CbCrTexture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  float y = (y_texture.sample(texture_sampler, input.texture_position).r -
+             16.0 / 255.0) *
+            (255.0 / 219.0);
+  float2 cb_cr = (cb_cr_texture.sample(texture_sampler, input.texture_position).rg -
+                  128.0 / 255.0) *
+                 (255.0 / 224.0);
+  float3 rgb = float3(y + 1.5748 * cb_cr.y,
+                      y - 0.1873 * cb_cr.x - 0.4681 * cb_cr.y,
+                      y + 1.8556 * cb_cr.x);
+  return masked(float4(saturate(rgb), 1.0),
+                clip_alpha(input.position.xy, input.clip, clips));
+}
+
+// One plane of BGRA, sampled as it is.
+fragment float4 bgra_surface_fragment(SurfaceFragmentInput input [[stage_in]],
+                                      constant Clip *clips
+                                      [[buffer(GlobalInputIndex_Clips)]],
+                                      texture2d<float> bgra_texture
+                                      [[texture(SurfaceInputIndex_YTexture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  return masked(bgra_texture.sample(texture_sampler, input.texture_position),
+                clip_alpha(input.position.xy, input.clip, clips));
+}
+
 struct NativeViewVertexOutput {
   float4 position [[position]];
   uint clip [[flat]];
