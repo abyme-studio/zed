@@ -1,12 +1,12 @@
 use crate::{
-    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, TextRun,
-    TextWrapStyle, WordBreak, WrapOptions, point, px,
+    Bounds, FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign,
+    TextRun, TextWrapStyle, WordBreak, WrapOptions, point, px, size,
 };
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     cell::RefCell,
     cmp,
     hash::{Hash, Hasher},
@@ -641,6 +641,65 @@ impl LineLayout {
     }
 }
 
+/// A replaced span of text: a box that stands on the line in its place, such as a chip or a small
+/// picture. The text system leaves room for it and says where it stands; the caller paints it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InlineObject {
+    /// The bytes of the text it stands for, at least one.
+    pub range: Range<usize>,
+    /// The width it takes on the line.
+    pub width: Pixels,
+    /// How far it reaches over the baseline. A row grows to hold it.
+    pub ascent: Pixels,
+    /// How far it reaches under the baseline.
+    pub descent: Pixels,
+    /// How it takes a width narrower than its own.
+    pub fit: InlineObjectFit,
+}
+
+/// How an [`InlineObject`] takes a wrap width narrower than itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InlineObjectFit {
+    /// It keeps its size, and runs past the row's end.
+    #[default]
+    Overflow,
+    /// It is as wide as the row, as high as it was.
+    Narrow,
+    /// It is as wide as the row, and as much lower as it is narrower.
+    Scale,
+}
+
+impl InlineObject {
+    /// It at the size it has in rows `wrap_width` wide.
+    pub(crate) fn fitted(&self, wrap_width: Option<Pixels>) -> Self {
+        let mut object = self.clone();
+        if let Some(wrap_width) = wrap_width
+            && object.width > wrap_width
+            && object.fit != InlineObjectFit::Overflow
+        {
+            if object.fit == InlineObjectFit::Scale {
+                let scale = wrap_width / object.width;
+                object.ascent *= scale;
+                object.descent *= scale;
+            }
+            object.width = wrap_width;
+        }
+        object
+    }
+}
+
+/// Where an [`InlineObject`] stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlineObjectPlacement {
+    /// Its box.
+    pub bounds: Bounds<Pixels>,
+    /// The baseline of its row.
+    pub baseline_y: Pixels,
+}
+
+/// The glyph an inline object leaves room with. No font has it, and it is never painted.
+pub(super) const INLINE_OBJECT_GLYPH: GlyphId = GlyphId(u32::MAX);
+
 /// A cluster of glyphs as it stands on the unwrapped line.
 struct PlacedCluster {
     start: WrapBoundary,
@@ -668,6 +727,9 @@ pub struct WrappedLineLayout {
     /// The width of the spaces each wrapped row ends with. They hang past the row's edge, so a
     /// centered or right-aligned row stands without them.
     pub(crate) hanging_widths: SmallVec<[Pixels; 1]>,
+
+    /// The boxes that stand on the line in place of some of its text, in source order.
+    pub(crate) inline_objects: Option<Arc<[InlineObject]>>,
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
@@ -750,10 +812,17 @@ impl<'a> VisualRow<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct PlacedRow<'a> {
-    pub(super) row: VisualRow<'a>,
-    pub(super) origin: Point<Pixels>,
+/// A visual row where a [`PlacedLine`] puts it.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedRow<'a> {
+    /// The row's glyphs.
+    pub row: VisualRow<'a>,
+    /// Its top left, where its first glyph starts.
+    pub origin: Point<Pixels>,
+    /// How far its baseline is under its top.
+    pub baseline: Pixels,
+    /// Its height, which grows to hold the inline objects on it.
+    pub height: Pixels,
     start_x: Pixels,
 }
 
@@ -766,6 +835,8 @@ impl<'a> PlacedRow<'a> {
                 end: None,
             },
             origin,
+            baseline: Pixels::ZERO,
+            height: Pixels::ZERO,
             start_x: Pixels::ZERO,
         }
     }
@@ -886,10 +957,31 @@ impl WrappedLineLayout {
     /// The size of the whole wrapped text, for the given line_height.
     /// can span multiple lines if there are multiple wrap boundaries.
     pub fn size(&self, line_height: Pixels) -> Size<Pixels> {
+        let height = if self.inline_objects.is_some() {
+            self.placed(line_height, TextAlign::Left, self.width())
+                .rows()
+                .map(|row| row.height)
+                .sum()
+        } else {
+            line_height * self.row_count()
+        };
         Size {
             width: self.width(),
-            height: line_height * self.row_count(),
+            height,
         }
+    }
+
+    /// The boxes that stand on the line in place of some of its text, in source order.
+    pub fn inline_objects(&self) -> &[InlineObject] {
+        self.inline_objects.as_deref().unwrap_or_default()
+    }
+
+    /// The distance from the line's top to its first row's baseline.
+    pub(crate) fn first_baseline(&self, line_height: Pixels) -> Option<Pixels> {
+        self.placed(line_height, TextAlign::Left, self.width())
+            .rows()
+            .next()
+            .map(|row| row.baseline)
     }
 
     /// The ascent of a line in this layout
@@ -931,7 +1023,7 @@ impl WrappedLineLayout {
             align,
             available_width,
         )
-        .hanging(&self.hanging_widths)
+        .with_wrapping(&self.hanging_widths, self.inline_objects())
     }
 
     /// The index corresponding to a given position in this layout for the given line height.
@@ -973,6 +1065,7 @@ pub struct PlacedLine<'a> {
     pub(super) layout: &'a LineLayout,
     boundaries: &'a [WrapBoundary],
     hanging_widths: &'a [Pixels],
+    inline_objects: &'a [InlineObject],
     pub(super) origin: Point<Pixels>,
     pub(super) line_height: Pixels,
     align: TextAlign,
@@ -991,6 +1084,7 @@ impl<'a> PlacedLine<'a> {
             layout,
             boundaries,
             hanging_widths: &[],
+            inline_objects: &[],
             origin: Point::default(),
             line_height,
             align,
@@ -998,9 +1092,63 @@ impl<'a> PlacedLine<'a> {
         }
     }
 
-    fn hanging(mut self, hanging_widths: &'a [Pixels]) -> Self {
+    fn with_wrapping(
+        mut self,
+        hanging_widths: &'a [Pixels],
+        inline_objects: &'a [InlineObject],
+    ) -> Self {
         self.hanging_widths = hanging_widths;
+        self.inline_objects = inline_objects;
         self
+    }
+
+    /// Whether it is one row at its origin, the height of its line.
+    fn is_plain(self) -> bool {
+        self.boundaries.is_empty()
+            && self.align == TextAlign::Left
+            && self.inline_objects.is_empty()
+    }
+
+    /// The baseline and the height of `row`, which grows to hold the boxes on it.
+    fn row_metrics(self, row: VisualRow<'a>) -> (Pixels, Pixels) {
+        let mut above = self.layout.baseline_offset(self.line_height);
+        if self.inline_objects.is_empty() {
+            return (above, self.line_height);
+        }
+        let mut below = self.line_height - above;
+        for glyph in row.runs().flat_map(|(_, glyphs)| glyphs) {
+            if let Some(object) = self.inline_object_at(glyph) {
+                above = above.max(object.ascent);
+                below = below.max(object.descent);
+            }
+        }
+        (above, above + below)
+    }
+
+    fn inline_object_at(self, glyph: &ShapedGlyph) -> Option<&'a InlineObject> {
+        if glyph.id != INLINE_OBJECT_GLYPH {
+            return None;
+        }
+        let objects = self.inline_objects;
+        let ix = objects.binary_search_by_key(&glyph.index, |object| object.range.start);
+        Some(&objects[ix.ok()?])
+    }
+
+    /// Where the inline object at `object_ix` stands, unless its row was clamped away.
+    pub fn inline_object_placement(self, object_ix: usize) -> Option<InlineObjectPlacement> {
+        let object = self.inline_objects.get(object_ix)?;
+        self.rows().find_map(|placed| {
+            let mut glyphs = placed.row.runs().flat_map(|(_, glyphs)| glyphs);
+            let glyph = glyphs.find(|glyph| glyph.index == object.range.start)?;
+            let baseline_y = placed.origin.y + placed.baseline;
+            Some(InlineObjectPlacement {
+                bounds: Bounds {
+                    origin: point(placed.glyph_x(glyph), baseline_y - object.ascent),
+                    size: size(object.width, object.ascent + object.descent),
+                },
+                baseline_y,
+            })
+        })
     }
 
     pub(crate) fn at(mut self, origin: Point<Pixels>) -> Self {
@@ -1012,10 +1160,19 @@ impl<'a> PlacedLine<'a> {
         self.origin.y + self.line_height * ix
     }
 
-    pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
+    /// Iterates the rows from the top, each where it stands.
+    pub fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
+        let mut next_y = self.origin.y;
         VisualRow::rows(self.layout, self.boundaries)
             .enumerate()
             .map(move |(ix, row)| {
+                let (baseline, height) = self.row_metrics(row);
+                let y = if self.inline_objects.is_empty() {
+                    self.row_y(ix)
+                } else {
+                    next_y
+                };
+                next_y = y + height;
                 let hanging_width = self.hanging_widths.get(ix).copied().unwrap_or_default();
                 let width = (row.width() - hanging_width).max(Pixels::ZERO);
                 let x = match self.align {
@@ -1025,7 +1182,9 @@ impl<'a> PlacedLine<'a> {
                 };
                 PlacedRow {
                     row,
-                    origin: point(x, self.row_y(ix)),
+                    origin: point(x, y),
+                    baseline,
+                    height,
                     start_x: row.start_x(),
                 }
             })
@@ -1052,11 +1211,15 @@ impl<'a> PlacedLine<'a> {
         if position.y < self.origin.y {
             return Err(0);
         }
-        if position.y >= self.row_y(self.boundaries.len() + 1) {
+        if self.inline_objects.is_empty() && position.y >= self.row_y(self.boundaries.len() + 1) {
             return Err(self.layout.len);
         }
-        let placed = if self.boundaries.is_empty() && self.align == TextAlign::Left {
+        let placed = if self.is_plain() {
             PlacedRow::unwrapped(self.layout, self.origin)
+        } else if !self.inline_objects.is_empty() {
+            self.rows()
+                .find(|row| position.y < row.origin.y + row.height)
+                .ok_or(self.layout.len)?
         } else {
             let mut ix = ((position.y - self.origin.y) / self.line_height) as usize;
             if position.y < self.row_y(ix) {
@@ -1085,7 +1248,7 @@ impl<'a> PlacedLine<'a> {
         if index > self.layout.len {
             return None;
         }
-        if self.boundaries.is_empty() && self.align == TextAlign::Left {
+        if self.is_plain() {
             return Some(point(
                 self.origin.x + self.layout.x_for_index(index),
                 self.origin.y,
@@ -1184,7 +1347,7 @@ impl CachedLine {
         text: &str,
         width: Pixels,
         max_lines: Option<usize>,
-        wrap_options: WrapOptions,
+        adjustments: &LineAdjustments,
         scratch: &RefCell<WrapScratch>,
     ) -> WrappedRows {
         let line = &self.layout;
@@ -1198,8 +1361,13 @@ impl CachedLine {
         {
             return WrappedRows::default();
         }
+        let wrap_options = adjustments.wrap_options;
         let plan = self.plan.get_or_init(|| {
-            line.wrap_plan(text, wrap_options.word_break, &mut scratch.borrow_mut())
+            line.wrap_plan(
+                &adjustments.text_to_wrap(text),
+                wrap_options.word_break,
+                &mut scratch.borrow_mut(),
+            )
         });
         let rows = line.wrap(plan, width, max_lines);
         // A clamped paragraph is not balanced: its hidden rows would move the visible breaks.
@@ -1411,7 +1579,7 @@ impl LineLayoutCache {
                             &text,
                             width,
                             max_lines,
-                            adjustments.wrap_options,
+                            adjustments,
                             &self.wrap_scratch,
                         )
                     });
@@ -1419,6 +1587,7 @@ impl LineLayoutCache {
                         unwrapped_layout: line.layout.clone(),
                         wrap_boundaries: boundaries,
                         hanging_widths,
+                        inline_objects: adjustments.inline_objects.clone(),
                         wrap_width,
                     })
                 },
@@ -1612,6 +1781,7 @@ pub(super) struct LineAdjustments {
     /// Covers the line.
     letters: SmallVec<[LetterRun; 1]>,
     wrap_options: WrapOptions,
+    inline_objects: Option<Arc<[InlineObject]>>,
 }
 
 /// A stretch of text whose letters are adjusted alike.
@@ -1628,6 +1798,7 @@ impl LineAdjustments {
         Self {
             letters: SmallVec::new(),
             wrap_options,
+            inline_objects: None,
         }
     }
 
@@ -1636,8 +1807,34 @@ impl LineAdjustments {
         let Self {
             letters,
             wrap_options: _,
+            inline_objects,
         } = self;
         letters.clear();
+        *inline_objects = None;
+    }
+
+    /// Has the objects of `objects` that begin within bytes `line` stand on it.
+    pub(super) fn push_inline_objects(&mut self, objects: &[InlineObject], line: Range<usize>) {
+        let start = objects.partition_point(|object| object.range.start < line.start);
+        let end = objects.partition_point(|object| object.range.start < line.end);
+        self.inline_objects = (start < end).then(|| {
+            let on_line = objects[start..end].iter().map(|object| InlineObject {
+                range: object.range.start - line.start..object.range.end - line.start,
+                ..object.clone()
+            });
+            on_line.collect()
+        });
+    }
+
+    /// `text` with letters where its inline objects stand, which hold to the words beside them.
+    fn text_to_wrap<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut text = Cow::Borrowed(text);
+        for InlineObject { range, .. } in self.inline_objects.iter().flat_map(|objects| &**objects)
+        {
+            let letters = "a".repeat(range.len());
+            text.to_mut().replace_range(range.clone(), &letters);
+        }
+        text
     }
 
     /// Adds the next `len` bytes, styled as `run`, and says whether their letters are adjusted
@@ -1665,7 +1862,8 @@ impl LineAdjustments {
     }
 
     /// Has the platform shape `text`. It shapes a line at one size, so the text is shaped apart
-    /// where its letters change theirs, as fonts are, and joined on one baseline.
+    /// where its letters change theirs, as fonts are, and joined on one baseline. An inline object
+    /// stands between the parts beside it.
     fn shape(
         &self,
         platform_text_system: &dyn PlatformTextSystem,
@@ -1673,18 +1871,32 @@ impl LineAdjustments {
         font_size: Pixels,
         runs: &[FontRun],
     ) -> LineLayout {
-        if self.letters.iter().all(|run| run.font_size.is_none()) {
+        let objects = self.inline_objects.as_deref().unwrap_or_default();
+        if objects.is_empty() && self.letters.iter().all(|run| run.font_size.is_none()) {
             return platform_text_system.layout_line(text, font_size, runs);
         }
 
-        let mut parts: SmallVec<[(Range<usize>, Pixels); 4]> = SmallVec::new();
+        let mut parts: SmallVec<[(Range<usize>, LinePart); 4]> = SmallVec::new();
+        let mut end = 0;
+        let mut objects = objects.iter().peekable();
         for run in &self.letters {
             let size = run.font_size.unwrap_or(font_size);
-            match parts.last_mut() {
-                Some((range, last_size)) if *last_size == size => range.end += run.len,
-                _ => {
-                    let start = parts.last().map_or(0, |(range, _)| range.end);
-                    parts.push((start..start + run.len, size));
+            let run_end = end + run.len;
+            while end < run_end {
+                if let Some(object) = objects.next_if(|object| object.range.start == end) {
+                    end = object.range.end;
+                    parts.push((object.range.clone(), LinePart::Object(object.width)));
+                    continue;
+                }
+                let start = end;
+                end = objects
+                    .peek()
+                    .map_or(run_end, |object| run_end.min(object.range.start));
+                match parts.last_mut() {
+                    Some((range, LinePart::Text(last_size))) if *last_size == size => {
+                        range.end = end;
+                    }
+                    _ => parts.push((start..end, LinePart::Text(size))),
                 }
             }
         }
@@ -1711,7 +1923,28 @@ impl LineAdjustments {
             len: text.len(),
             ..Default::default()
         };
-        for (range, size) in parts {
+        for (range, part) in parts {
+            let size = match part {
+                LinePart::Text(size) => size,
+                LinePart::Object(width) => {
+                    let mut run_end = 0;
+                    let run = runs.iter().find(|run| {
+                        run_end += run.len;
+                        range.start < run_end
+                    });
+                    line.runs.push(ShapedRun {
+                        font_id: run.map_or(FontId(0), |run| run.font_id),
+                        glyphs: ShapedGlyphs::from_vec(vec![ShapedGlyph {
+                            id: INLINE_OBJECT_GLYPH,
+                            position: point(line.width, Pixels::ZERO),
+                            index: range.start,
+                            is_emoji: false,
+                        }]),
+                    });
+                    line.width += width;
+                    continue;
+                }
+            };
             let mut start = 0;
             let runs = runs
                 .iter()
@@ -1730,6 +1963,15 @@ impl LineAdjustments {
             line.width += part.width;
             line.ascent = line.ascent.max(part.ascent);
             line.descent = line.descent.max(part.descent);
+        }
+        if line.ascent == Pixels::ZERO
+            && let Some(run) = runs.first()
+        {
+            // Nothing but objects: they stand on the baseline their text would have had.
+            let space =
+                platform_text_system.layout_line(" ", font_size, &[FontRun { len: 1, ..*run }]);
+            line.ascent = space.ascent;
+            line.descent = space.descent;
         }
         line
     }
@@ -1819,6 +2061,14 @@ impl LineAdjustments {
         }
         layout.width += offset;
     }
+}
+
+/// What stands on a line where its text is shaped apart.
+enum LinePart {
+    /// Text at this size.
+    Text(Pixels),
+    /// An inline object this wide.
+    Object(Pixels),
 }
 
 impl LetterRun {
@@ -2297,6 +2547,7 @@ mod tests {
             unwrapped_layout: Arc::new(layout),
             wrap_boundaries: rows.boundaries,
             hanging_widths: rows.hanging_widths,
+            inline_objects: None,
             wrap_width: Some(px(width)),
         }
     }
@@ -3142,6 +3393,85 @@ mod tests {
         // One row, or a clamped paragraph, wraps as auto.
         assert!(starts("aa bb", TextWrapStyle::Balance, None).is_empty());
         assert_eq!(starts(text, TextWrapStyle::Balance, Some(2)), [12]);
+    }
+
+    #[test]
+    fn an_inline_object_takes_room_and_raises_its_row() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let text = "ab [box]cd ef";
+        let runs = [TextRun {
+            len: text.len(),
+            font: font(".ZedMono"),
+            ..Default::default()
+        }];
+        let object = InlineObject {
+            range: 3..8,
+            width: px(50.),
+            ascent: px(30.),
+            descent: px(10.),
+            fit: InlineObjectFit::Overflow,
+        };
+        let shape = |text: &'static str, len, wrap_width, objects: &[InlineObject]| {
+            let run = TextRun {
+                len,
+                ..runs[0].clone()
+            };
+            text_system
+                .shape_text_with_inline_objects(
+                    text.into(),
+                    px(10.),
+                    &[run],
+                    wrap_width,
+                    None,
+                    WrapOptions::default(),
+                    objects,
+                )
+                .unwrap()
+                .remove(0)
+        };
+        let em = shape("m", 1, None, &[]).width();
+        let line = shape(text, text.len(), None, std::slice::from_ref(&object));
+        assert_eq!(line.width(), em * 8. + px(50.));
+        assert_eq!(line.unwrapped_layout.x_for_index(8), em * 3. + px(50.));
+        assert_ne!(shape(text, text.len(), None, &[]).width(), line.width());
+
+        // It holds to the word after it, so both go down where they do not fit after "ab ".
+        let width = em * 2. + px(50.);
+        let line = shape(text, text.len(), Some(width), &[object]);
+        assert_eq!(line.source_breaks().collect_vec(), [3, 11]);
+        let line_height = px(20.);
+        let baseline = line.unwrapped_layout.baseline_offset(line_height);
+        let placed = line.placed(line_height, TextAlign::Left, width);
+        let rows = placed
+            .rows()
+            .map(|row| (row.origin.y, row.height))
+            .collect_vec();
+        let height = px(30.) + (line_height - baseline).max(px(10.));
+        assert_eq!(
+            rows,
+            [
+                (px(0.), px(20.)),
+                (px(20.), height),
+                (px(20.) + height, px(20.))
+            ]
+        );
+        assert_eq!(line.size(line_height).height, px(40.) + height);
+        let placement = placed.inline_object_placement(0).unwrap();
+        assert_eq!(
+            placement.bounds,
+            Bounds::new(point(px(0.), px(20.)), size(px(50.), px(40.)))
+        );
+        assert_eq!(placement.baseline_y, px(50.));
+        assert_eq!(placed.index_for_position(point(px(51.), px(21.))), Ok(8));
+        assert_eq!(
+            placed.index_for_position(point(px(1.), px(21.) + height)),
+            Ok(11)
+        );
+        assert_eq!(
+            placed.position_for_index(11, WrapAffinity::Downstream),
+            Some(point(px(0.), px(20.) + height))
+        );
     }
 
     #[test]

@@ -971,6 +971,31 @@ impl WindowTextSystem {
         line_clamp: Option<usize>,
         wrap_options: WrapOptions,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_with_inline_objects(
+            text,
+            font_size,
+            runs,
+            wrap_width,
+            line_clamp,
+            wrap_options,
+            &[],
+        )
+    }
+
+    /// Shape a multi line string of text with an [`InlineObject`] standing in place of some of it.
+    /// See [`Self::shape_text`].
+    ///
+    /// The objects are in source order, apart, on character boundaries, and none holds a newline.
+    pub fn shape_text_with_inline_objects(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        wrap_options: WrapOptions,
+        inline_objects: &[InlineObject],
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         if line_clamp == Some(0) {
             return Ok(SmallVec::new());
         }
@@ -1039,6 +1064,9 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
+            if !inline_objects.is_empty() {
+                adjustments.push_inline_objects(inline_objects, line_start..line_end);
+            }
             let layout = self.line_layout_cache.layout_adjusted_wrapped_line(
                 &line_text,
                 font_size,

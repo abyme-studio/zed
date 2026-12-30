@@ -1,3 +1,4 @@
+use super::line_layout::INLINE_OBJECT_GLYPH;
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
     RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
@@ -551,14 +552,16 @@ fn paint_line(
     window.paint_layer(|window| {
         let layout = line.layout;
         let line_height = line.line_height;
-        let baseline_offset = layout.baseline_offset(line_height);
+        let text_baseline = layout.baseline_offset(line_height);
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
         for placed in line.rows() {
-            let row_y = placed.origin.y;
+            // The text keeps its own line height within a row an inline object makes taller.
+            let row_y = placed.origin.y + (placed.baseline - text_baseline);
+            let baseline_offset = text_baseline;
             let mut active = 0..0;
             let mut color = black();
             let mut font_size = layout.font_size;
@@ -657,6 +660,9 @@ fn paint_line(
                     glyphs = rest;
                     let run = window.prepare_glyph_run(&mut glyph_state, font_id, font_size, color);
                     for glyph in span {
+                        if glyph.id == INLINE_OBJECT_GLYPH {
+                            continue;
+                        }
                         let origin = point(
                             placed.glyph_x(glyph),
                             row_y + baseline_offset + glyph.position.y,
@@ -728,8 +734,9 @@ fn paint_line_background(
     window.paint_layer(|window| {
         let mut decorations = DecorationCursor::default();
         let line_height = line.line_height;
+        let text_baseline = line.layout.baseline_offset(line_height);
         for placed in line.rows() {
-            let row_y = placed.origin.y;
+            let row_y = placed.origin.y + (placed.baseline - text_baseline);
             let mut active = 0..0;
             let mut current_background: Option<(Pixels, Hsla)> = None;
             for (_, glyphs) in placed.row.runs() {

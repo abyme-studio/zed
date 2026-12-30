@@ -3,10 +3,10 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity, WrappedLine,
-    WrappedLineLayout, taffy::LeafMeasurement,
+    Hitbox, HitboxBehavior, InlineObject, InlineObjectPlacement, InspectorElementId, IntoElement,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    SharedString, Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom,
+    WhiteSpace, Window, WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -266,7 +266,7 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, window, cx);
+        let layout_id = state.layout(SharedString::new_static(self), None, Vec::new(), window, cx);
         (layout_id, state)
     }
 
@@ -332,7 +332,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
+        let layout_id = state.layout(self.clone(), None, Vec::new(), window, cx);
         (layout_id, state)
     }
 
@@ -372,6 +372,7 @@ pub struct StyledText {
     runs: Option<Vec<TextRun>>,
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
+    inline_objects: Vec<InlineObject>,
     layout: TextLayout,
 }
 
@@ -383,6 +384,7 @@ impl StyledText {
             runs: None,
             delayed_highlights: None,
             delayed_font_family_overrides: None,
+            inline_objects: Vec::new(),
             layout: TextLayout::default(),
         }
     }
@@ -516,6 +518,28 @@ impl StyledText {
         self.runs = Some(runs);
         self
     }
+
+    /// Has each of `inline_objects` stand in place of its range of the text. The element leaves
+    /// room for them; [`TextLayout::inline_object_placement`] says where, once it is prepainted.
+    ///
+    /// They must be sorted by range start, non-overlapping, and on character boundaries, and none
+    /// may hold a newline.
+    pub fn with_inline_objects(
+        mut self,
+        inline_objects: impl IntoIterator<Item = InlineObject>,
+    ) -> Self {
+        let mut previous_end = 0;
+        self.inline_objects = inline_objects
+            .into_iter()
+            .inspect(|InlineObject { range, .. }| {
+                debug_assert!(range.start >= previous_end);
+                debug_assert!(!self.text[range.clone()].is_empty());
+                debug_assert!(!self.text[range.clone()].contains('\n'));
+                previous_end = range.end;
+            })
+            .collect();
+        self
+    }
 }
 
 impl Element for StyledText {
@@ -550,7 +574,10 @@ impl Element for StyledText {
             Self::apply_font_family_overrides(runs, overrides);
         }
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let inline_objects = mem::take(&mut self.inline_objects);
+        let layout_id = self
+            .layout
+            .layout(self.text.clone(), runs, inline_objects, window, cx);
         (layout_id, ())
     }
 
@@ -599,6 +626,8 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     placement: Option<TextPlacement>,
+    /// Which of the element's inline objects truncation left, in order.
+    kept_inline_objects: SmallVec<[usize; 0]>,
 }
 
 #[derive(Clone, Copy)]
@@ -612,6 +641,7 @@ struct TextPlacement {
 pub(crate) struct TextMeasure {
     text: SharedString,
     runs: Vec<TextRun>,
+    inline_objects: Vec<InlineObject>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -630,6 +660,7 @@ impl TextMeasure {
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
+            || self.inline_objects != previous.inline_objects
             || self.text_style != previous.text_style
         {
             return false;
@@ -672,6 +703,7 @@ impl TextMeasure {
         let Self {
             text,
             runs,
+            inline_objects,
             text_style,
             font_size,
             line_height,
@@ -731,6 +763,16 @@ impl TextMeasure {
             };
         }
 
+        let mut inline_objects: Cow<[InlineObject]> = if inline_objects.is_empty() {
+            Cow::Borrowed(&[])
+        } else {
+            let fitted = inline_objects
+                .iter()
+                .map(|object| object.fitted(wrap_width));
+            Cow::Owned(fitted.collect())
+        };
+        let mut kept_inline_objects = (0..inline_objects.len()).collect();
+        let whole_text = text;
         let (text, runs) = if text_style.line_clamp == Some(0) {
             (SharedString::default(), Cow::Borrowed(&[][..]))
         } else if let Some(hard_line_end) = hard_line_end {
@@ -760,13 +802,14 @@ impl TextMeasure {
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text_with_options(
+                .shape_text_with_inline_objects(
                     text.clone(),
                     font_size,
                     &runs,
                     None,
                     None,
                     text_style.wrap_options(),
+                    &inline_objects,
                 )
                 .log_err()
                 && unclipped
@@ -792,16 +835,26 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
+        if !inline_objects.is_empty() && text != *whole_text {
+            let affix = if hard_line_end.is_some() || text.contains(&*truncation_affix) {
+                &*truncation_affix
+            } else {
+                ""
+            };
+            (inline_objects, kept_inline_objects) =
+                truncate_inline_objects(&inline_objects, whole_text, &text, affix, truncate_from);
+        }
         // Text that fails to shape is measured as empty.
         let lines = window
             .text_system()
-            .shape_text_with_options(
+            .shape_text_with_inline_objects(
                 text,
                 font_size,
                 &runs,
                 wrap_width,            // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
                 text_style.wrap_options(),
+                &inline_objects,
             )
             .log_err()
             .unwrap_or_default();
@@ -824,6 +877,7 @@ impl TextMeasure {
                 truncate_width,
                 size: Some(size),
                 placement: None,
+                kept_inline_objects,
             });
         }
         LeafMeasurement {
@@ -835,8 +889,43 @@ impl TextMeasure {
 
 /// The baseline the first of `lines` is painted on, measured from the top of the text.
 fn first_baseline(lines: &[WrappedLine], line_height: Pixels) -> Option<Pixels> {
-    let line = lines.first()?;
-    Some(line.unwrapped_layout.baseline_offset(line_height))
+    lines.first()?.first_baseline(line_height)
+}
+
+/// The inline objects truncation left, where they stand in the text it left, and which of `objects`
+/// they are.
+fn truncate_inline_objects<'a>(
+    objects: &[InlineObject],
+    text: &str,
+    truncated: &str,
+    affix: &str,
+    truncate_from: TruncateFrom,
+) -> (Cow<'a, [InlineObject]>, SmallVec<[usize; 0]>) {
+    let kept = truncated.len() - affix.len();
+    let front = match truncate_from {
+        TruncateFrom::End => kept,
+        TruncateFrom::Start => 0,
+        TruncateFrom::Middle => truncated.find(affix).unwrap_or(kept).min(kept),
+    };
+    let back = text.len() - (kept - front);
+    let left = objects.iter().enumerate().filter_map(|(ix, object)| {
+        let Range { start, end } = object.range;
+        let range = if end <= front {
+            start..end
+        } else if start >= back {
+            let moved = |at: usize| truncated.len() - (text.len() - at);
+            moved(start)..moved(end)
+        } else {
+            return None;
+        };
+        let object = InlineObject {
+            range,
+            ..object.clone()
+        };
+        Some((object, ix))
+    });
+    let (objects, indices): (Vec<_>, SmallVec<_>) = left.unzip();
+    (Cow::Owned(objects), indices)
 }
 
 impl TextLayoutInner {
@@ -857,6 +946,7 @@ impl TextLayoutInner {
             truncate_width: self.truncate_width,
             size: self.size,
             placement: None,
+            kept_inline_objects: self.kept_inline_objects.clone(),
         }
     }
 }
@@ -866,12 +956,13 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        inline_objects: Vec<InlineObject>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
         window.request_keyed_measure(
             &crate::Style::default(),
-            self.measurement(text, runs, window),
+            self.measurement(text, runs, inline_objects, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
         )
@@ -881,6 +972,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        inline_objects: Vec<InlineObject>,
         window: &Window,
     ) -> TextMeasure {
         let text_style = window.text_style();
@@ -899,6 +991,7 @@ impl TextLayout {
         TextMeasure {
             text,
             runs,
+            inline_objects,
             text_style,
             font_size,
             line_height,
@@ -1069,6 +1162,34 @@ impl TextLayout {
             .iter()
             .map(|line| line.layout.clone())
             .collect()
+    }
+
+    /// Where the element's inline object at `index` stands, or `None` if truncation or a clamp left
+    /// it out.
+    pub fn inline_object_placement(&self, index: usize) -> Option<InlineObjectPlacement> {
+        let element_state = self.0.borrow();
+        let element_state = element_state
+            .as_ref()
+            .expect("measurement has not been performed");
+        let TextPlacement { bounds, align } = element_state
+            .placement
+            .expect("prepaint has not been performed");
+        let line_height = element_state.line_height;
+        let mut kept = element_state.kept_inline_objects.iter();
+        let mut index = kept.position(|&kept| kept == index)?;
+        let mut line_origin = bounds.origin;
+        for line in &element_state.lines {
+            let on_line = line.inline_objects().len();
+            if index < on_line {
+                return line
+                    .placed(line_height, align, bounds.size.width)
+                    .at(line_origin)
+                    .inline_object_placement(index);
+            }
+            index -= on_line;
+            line_origin.y += line.size(line_height).height;
+        }
+        None
     }
 
     /// The bounds of this layout.
@@ -1428,8 +1549,46 @@ impl Element for InteractiveText {
 mod tests {
     use super::*;
     use crate::{
-        InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
+        InlineObjectFit, InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div,
+        point, px, size,
     };
+
+    #[crate::test]
+    fn inline_objects_stand_where_the_text_leaves_room(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let object = |range, fit| InlineObject {
+            range,
+            width: px(40.),
+            ascent: px(20.),
+            descent: px(4.),
+            fit,
+        };
+        let mut layouts = Vec::new();
+        window.draw(Point::default(), crate::size(px(20.), px(400.)), |_, _| {
+            let mut text = |truncated: bool| {
+                let text = StyledText::new("[] b\n[]").with_inline_objects([
+                    object(0..2, InlineObjectFit::Scale),
+                    object(5..7, InlineObjectFit::Overflow),
+                ]);
+                layouts.push(text.layout().clone());
+                let text = div().w_full().child(text);
+                if truncated { text.truncate() } else { text }
+            };
+            div().size_full().child(text(false)).child(text(true))
+        });
+        let [whole, truncated] = &layouts[..] else {
+            unreachable!()
+        };
+        // The first is as wide as the text's box and as much lower, the second runs past it.
+        let first = whole.inline_object_placement(0).unwrap().bounds;
+        assert_eq!(first.size, crate::size(px(20.), px(12.)));
+        let second = whole.inline_object_placement(1).unwrap().bounds;
+        assert_eq!(second.size, crate::size(px(40.), px(24.)));
+        assert_eq!(second.origin.x, px(0.));
+        assert!(second.top() > first.bottom());
+        // Neither fits the one line a truncated text is cut at.
+        assert_eq!(truncated.inline_object_placement(1), None);
+    }
 
     #[crate::test]
     fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
@@ -1666,6 +1825,7 @@ mod tests {
             truncate_width: None,
             size: None,
             placement: None,
+            kept_inline_objects: Default::default(),
         }));
 
         assert_eq!(layout.wrapped_text(), "אב\nגד\nהו");
@@ -1867,12 +2027,12 @@ mod tests {
             let fresh_size =
                 |space: Size<crate::AvailableSpace>, window: &mut Window, cx: &mut App| {
                     TextLayout::default()
-                        .measurement(text.clone(), None, window)
+                        .measurement(text.clone(), None, Vec::new(), window)
                         .measure(Size::default(), space, false, window, cx)
                 };
 
             let layout = TextLayout::default();
-            let mut measure = layout.measurement(text.clone(), None, window);
+            let mut measure = layout.measurement(text.clone(), None, Vec::new(), window);
             let narrow_size = measure.measure(Size::default(), narrow, true, window, cx);
             // An unconstrained probe measures the unwrapped text, rather than answering
             // with the size of whatever was measured before it.
@@ -1893,7 +2053,7 @@ mod tests {
             // A measure with the same inputs takes over the lines, and measures the same
             // as one measuring from scratch.
             let next_layout = TextLayout::default();
-            let mut next = next_layout.measurement(text.clone(), None, window);
+            let mut next = next_layout.measurement(text.clone(), None, Vec::new(), window);
             assert!(next.reuse_measurement(&mut measure));
             assert_eq!(painted_height(&next_layout), Some(wide_size.size.height));
             for space in [narrow, wide, unconstrained] {
@@ -1903,7 +2063,8 @@ mod tests {
                 );
             }
 
-            let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
+            let mut changed =
+                TextLayout::default().measurement("Other text".into(), None, Vec::new(), window);
             assert!(!changed.reuse_measurement(&mut next));
         });
     }
