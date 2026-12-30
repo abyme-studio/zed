@@ -433,6 +433,9 @@ pub struct TextStyle {
     /// Line height in pixels, rems, or a multiplier of each element's font size.
     pub line_height: DefiniteLength,
 
+    /// Extra space after each character, as CSS `letter-spacing`
+    pub letter_spacing: Option<Pixels>,
+
     /// The font weight, e.g. bold
     pub font_weight: FontWeight,
 
@@ -471,6 +474,7 @@ impl Default for TextStyle {
             font_fallbacks: None,
             font_size: rems(1.).into(),
             line_height: phi(),
+            letter_spacing: None,
             font_weight: FontWeight::default(),
             font_style: FontStyle::default(),
             background_color: None,
@@ -549,6 +553,7 @@ impl TextStyle {
             background_color: self.background_color,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            letter_spacing: self.letter_spacing,
         }
     }
 }

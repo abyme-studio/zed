@@ -1,9 +1,9 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -87,6 +87,13 @@ pub trait Styled: Sized {
     /// `Overflow::Scroll`.
     fn scrollbar_width(mut self, width: impl Into<AbsoluteLength>) -> Self {
         self.style().scrollbar_width = Some(width.into());
+        self
+    }
+
+    /// Sets the extra space after each character of the text, as CSS `letter-spacing`.
+    /// A negative value draws the characters closer together.
+    fn letter_spacing(mut self, spacing: impl Into<Pixels>) -> Self {
+        self.text_style().letter_spacing = Some(spacing.into());
         self
     }
 

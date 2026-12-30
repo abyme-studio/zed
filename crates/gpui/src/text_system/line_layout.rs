@@ -1,5 +1,6 @@
 use crate::{
-    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, TextRun,
+    point, px,
 };
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
@@ -115,7 +116,14 @@ impl ShapedGlyphs {
     }
 
     pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut Point<Pixels>> {
-        self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
+        self.indexed_positions_mut().map(|(_, position)| position)
+    }
+
+    /// Each glyph's source byte index, which moving a glyph leaves alone, with its position.
+    fn indexed_positions_mut(&mut self) -> impl Iterator<Item = (usize, &mut Point<Pixels>)> {
+        self.glyphs
+            .iter_mut()
+            .map(|glyph| (glyph.index, &mut glyph.position))
     }
 
     /// Append a glyph in paint order.
@@ -1211,11 +1219,31 @@ impl LineLayoutCache {
         self.state.borrow().previous_frame.used_wrapped_lines.len()
     }
 
-    pub(super) fn layout_wrapped_line<Text>(
+    #[cfg(test)]
+    fn layout_wrapped_line(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+    ) -> Arc<WrappedLineLayout> {
+        self.layout_adjusted_wrapped_line(
+            text,
+            font_size,
+            runs,
+            &LineAdjustments::default(),
+            wrap_width,
+            max_lines,
+        )
+    }
+
+    pub(super) fn layout_adjusted_wrapped_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        adjustments: &LineAdjustments,
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
     ) -> Arc<WrappedLineLayout>
@@ -1228,6 +1256,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            adjustments,
             wrap_width,
             max_lines,
             force_width: None,
@@ -1255,6 +1284,7 @@ impl LineLayoutCache {
                 &text,
                 font_size,
                 runs,
+                adjustments,
                 None,
                 |line| {
                     let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
@@ -1271,6 +1301,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                adjustments: adjustments.clone(),
                 wrap_width,
                 max_lines,
                 force_width: None,
@@ -1297,12 +1328,34 @@ impl LineLayoutCache {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
+        self.layout_adjusted_line(
+            text,
+            font_size,
+            runs,
+            &LineAdjustments::default(),
+            force_width,
+        )
+    }
+
+    pub(super) fn layout_adjusted_line<Text>(
+        &self,
+        text: Text,
+        font_size: Pixels,
+        runs: &[FontRun],
+        adjustments: &LineAdjustments,
+        force_width: Option<Pixels>,
+    ) -> Arc<LineLayout>
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
         let _font_generation = self.clear_if_font_generation_changed();
         self.with_line(
             &mut self.state.borrow_mut(),
             text,
             font_size,
             runs,
+            adjustments,
             force_width,
             |line| line.layout.clone(),
         )
@@ -1314,6 +1367,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        adjustments: &LineAdjustments,
         force_width: Option<Pixels>,
         f: impl FnOnce(&CachedLine) -> R,
     ) -> R
@@ -1325,6 +1379,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            adjustments,
             wrap_width: None,
             max_lines: None,
             force_width,
@@ -1343,6 +1398,7 @@ impl LineLayoutCache {
             let mut layout = self
                 .platform_text_system
                 .layout_line(&text, font_size, runs);
+            adjustments.apply_letter_spacing(&mut layout);
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -1352,6 +1408,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                adjustments: adjustments.clone(),
                 wrap_width: None,
                 max_lines: None,
                 force_width,
@@ -1418,6 +1475,95 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
     }
 }
 
+/// What changes a line once the platform has shaped it. The [`FontRun`]s the platform is given
+/// say nothing of it, so every text system gets it the same way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct LineAdjustments {
+    /// Covers the line.
+    letters: SmallVec<[LetterRun; 1]>,
+}
+
+/// A stretch of text whose letters are adjusted alike.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LetterRun {
+    len: usize,
+    spacing: Pixels,
+}
+
+impl LineAdjustments {
+    pub(super) fn clear(&mut self) {
+        let Self { letters } = self;
+        letters.clear();
+    }
+
+    /// Adds the next `len` bytes, styled as `run`, and says whether their letters are adjusted
+    /// unlike those before.
+    pub(super) fn push_run(&mut self, run: &TextRun, len: usize) -> bool {
+        let next = LetterRun {
+            len,
+            spacing: run.letter_spacing.unwrap_or_default(),
+        };
+        match self.letters.last_mut() {
+            Some(last) if last.is_like(&next) => {
+                last.len += len;
+                false
+            }
+            Some(_) => {
+                self.letters.push(next);
+                true
+            }
+            None => {
+                self.letters.push(next);
+                false
+            }
+        }
+    }
+
+    // Letter spacing adds its space after each character, as CSS `letter-spacing` does,
+    // trailing space included. Glyphs that share a text index (a ligature's parts, a
+    // cluster's marks) are one character and move together.
+    fn apply_letter_spacing(&self, layout: &mut LineLayout) {
+        if self.letters.iter().all(|run| run.spacing == Pixels::ZERO) {
+            return;
+        }
+        let spacing_at = |index: usize| {
+            let mut end = 0;
+            self.letters
+                .iter()
+                .find(|run| {
+                    end += run.len;
+                    index < end
+                })
+                .map_or(Pixels::ZERO, |run| run.spacing)
+        };
+
+        let mut offset = Pixels::ZERO;
+        let mut previous = None;
+        for run in &mut layout.runs {
+            for (index, position) in run.glyphs.indexed_positions_mut() {
+                if let Some(previous) = previous
+                    && previous != index
+                {
+                    offset += spacing_at(previous);
+                }
+                position.x += offset;
+                previous = Some(index);
+            }
+        }
+        if let Some(previous) = previous {
+            offset += spacing_at(previous);
+        }
+        layout.width += offset;
+    }
+}
+
+impl LetterRun {
+    fn is_like(&self, other: &Self) -> bool {
+        let Self { len: _, spacing } = self;
+        *spacing == other.spacing
+    }
+}
+
 /// A run of text with a single font.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[expect(missing_docs)]
@@ -1435,6 +1581,7 @@ struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
+    adjustments: LineAdjustments,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -1445,6 +1592,7 @@ struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
     runs: &'a [FontRun],
+    adjustments: &'a LineAdjustments,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -1470,6 +1618,7 @@ impl AsCacheKeyRef for CacheKey {
             text,
             font_size,
             runs,
+            adjustments,
             wrap_width,
             max_lines,
             force_width,
@@ -1478,6 +1627,7 @@ impl AsCacheKeyRef for CacheKey {
             text,
             font_size: *font_size,
             runs: runs.as_slice(),
+            adjustments,
             wrap_width: *wrap_width,
             max_lines: *max_lines,
             force_width: *force_width,
@@ -2511,5 +2661,75 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    fn glyph_xs(layout: &LineLayout) -> Vec<Pixels> {
+        layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.position.x))
+            .collect()
+    }
+
+    #[test]
+    fn letter_spacing_follows_each_character_and_moves_a_cluster_together() {
+        // "ab" then "é" as two glyphs sharing index 2, the second run spaced wider.
+        let glyph = |x, index| ShapedGlyph {
+            id: GlyphId(0),
+            position: point(px(x), px(0.)),
+            index,
+            is_emoji: false,
+        };
+        let mut layout = LineLayout {
+            width: px(30.),
+            len: 5,
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: [glyph(0., 0), glyph(10., 1), glyph(20., 2), glyph(20., 2)]
+                    .into_iter()
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        let mut adjustments = LineAdjustments::default();
+        for (len, spacing) in [(2, 2.), (3, 5.)] {
+            let run = TextRun {
+                letter_spacing: Some(px(spacing)),
+                ..Default::default()
+            };
+            adjustments.push_run(&run, len);
+        }
+
+        adjustments.apply_letter_spacing(&mut layout);
+
+        assert_eq!(glyph_xs(&layout), [0., 12., 24., 24.].map(px));
+        // 2 + 2 after "a" and "b", 5 after the cluster.
+        assert_eq!(layout.width, px(39.));
+    }
+
+    #[test]
+    fn letter_spacing_widens_a_shaped_line_and_keys_the_cache() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let text = SharedString::from("abcd");
+        let run = TextRun {
+            len: text.len(),
+            ..Default::default()
+        };
+        let spaced = TextRun {
+            letter_spacing: Some(px(3.)),
+            ..run.clone()
+        };
+
+        let plain = text_system.shape_line(text.clone(), px(14.), &[run], None);
+        let wide = text_system.shape_line(text, px(14.), &[spaced], None);
+
+        assert_eq!(wide.width(), plain.width() + px(12.));
+        let moved = glyph_xs(&plain)
+            .into_iter()
+            .enumerate()
+            .map(|(ix, x)| x + px(3.) * ix)
+            .collect_vec();
+        assert_eq!(glyph_xs(&wide), moved);
     }
 }

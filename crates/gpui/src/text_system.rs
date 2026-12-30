@@ -953,12 +953,14 @@ impl WindowTextSystem {
         }
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
+        let mut adjustments = LineAdjustments::default();
 
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
+            adjustments.clear();
 
             let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
@@ -988,11 +990,13 @@ impl WindowTextSystem {
                     });
                     true
                 };
+                let letters_changed = adjustments.push_run(run, run_len_within_line);
 
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
+                    && !letters_changed
                 {
                     font_run.len += run_len_within_line;
                 } else {
@@ -1010,9 +1014,14 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            let layout = self.line_layout_cache.layout_adjusted_wrapped_line(
+                &line_text,
+                font_size,
+                &font_runs,
+                &adjustments,
+                wrap_width,
+                remaining,
+            );
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
@@ -1069,16 +1078,21 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let font_runs = self.font_runs(runs);
-        let layout = self
-            .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+        let (font_runs, adjustments) = self.font_runs(runs);
+        let layout = self.line_layout_cache.layout_adjusted_line(
+            text,
+            font_size,
+            &font_runs,
+            &adjustments,
+            force_width,
+        );
         self.font_runs_buffer.set(font_runs);
         layout
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, runs: &[TextRun]) -> (Vec<FontRun>, LineAdjustments) {
         let mut last_run = None::<&TextRun>;
+        let mut adjustments = LineAdjustments::default();
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
 
@@ -1095,11 +1109,13 @@ impl WindowTextSystem {
                 last_run = Some(run);
                 true
             };
+            let letters_changed = adjustments.push_run(run, run.len);
 
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
+                && !letters_changed
             {
                 font_run.len += run.len;
             } else {
@@ -1110,7 +1126,7 @@ impl WindowTextSystem {
             }
         }
 
-        font_runs
+        (font_runs, adjustments)
     }
 
     fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
@@ -1344,6 +1360,8 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// Extra space after each character (if any)
+    pub letter_spacing: Option<Pixels>,
 }
 
 #[cfg(all(target_os = "macos", test))]
