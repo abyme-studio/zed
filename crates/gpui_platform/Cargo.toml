@@ -119,6 +119,9 @@ libtest-mimic = "0.8.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_platform_android.workspace = true
+
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_platform_ios.workspace = true
 

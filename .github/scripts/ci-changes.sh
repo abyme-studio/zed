@@ -71,6 +71,9 @@ classify() {
         crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true backend=windows ;;
         crates/gpui_platform_macos/* | crates/gpui_platform_apple/* | crates/gpui_renderer_metal/*) native_macos=true backend=macos ;;
 
+        # No job builds the Android backend yet; the native jobs run its portable tests.
+        crates/gpui_platform_android/*) native_linux=true backend=android ;;
+
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/*) backend=ios ;;
         .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;

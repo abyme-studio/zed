@@ -22,7 +22,7 @@ pub fn application() -> gpui::Application {
 ///
 /// On Linux, macOS and Windows, its windows lay out, shape text and run frames on a timer, but
 /// show nothing and receive no input from the system. Send them input with
-/// [`gpui::Window::dispatch_event`]. iOS and the web have no headless mode and open real windows.
+/// [`gpui::Window::dispatch_event`]. Android, iOS and the web have no headless mode and open real windows.
 ///
 /// On Linux and FreeBSD, enable the `text-system`, `wayland` or `x11` feature to shape text. Without
 /// them, every character has the same width.
@@ -70,6 +70,7 @@ pub fn web_init() {
 /// Returns the default [`Platform`] for the current OS.
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {
+        target_os = "android" => gpui_platform_android::current_platform(headless),
         target_os = "ios" => gpui_platform_ios::current_platform(headless),
         target_os = "macos" => Rc::new(gpui_platform_macos::MacPlatform::new(headless)),
         target_os = "windows" => Rc::new(
