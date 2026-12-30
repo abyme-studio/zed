@@ -2,15 +2,15 @@ use super::{CallbackSlot, platform::IosPlatformState, window::IosWindowState};
 use gpui::{AppLifecyclePhase, WindowVisibility};
 use gpui_platform_apple::main_thread_marker;
 use objc2::{
-    ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
-    msg_send,
+    AnyThread, ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class,
+    extern_methods, msg_send,
     rc::{Allocated, Retained},
     runtime::AnyObject,
     sel,
 };
 use objc2_foundation::{
-    NSDictionary, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
-    NSUserActivity, NSUserActivityTypeBrowsingWeb,
+    NSData, NSDictionary, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet,
+    NSString, NSUserActivity, NSUserActivityTypeBrowsingWeb,
 };
 use objc2_quartz_core::CADisplayLink;
 use objc2_ui_kit::{
@@ -41,6 +41,63 @@ thread_local! {
     // UIKit constructs delegates by class name, including on scene restoration.
     // Only delegate initialization and the legacy status-bar setter consult this.
     static CURRENT_PLATFORM: RefCell<Weak<IosPlatformState>> = RefCell::default();
+    static SAVED_STATE: RefCell<SavedState> = RefCell::default();
+}
+
+/// The app's own state, kept in the scene's restoration activity so that it outlives the process.
+#[derive(Default)]
+struct SavedState {
+    restored: Option<Vec<u8>>,
+    save: Option<Rc<dyn Fn() -> Option<Vec<u8>>>>,
+}
+
+const SAVED_STATE_ACTIVITY: &str = "dev.gpui.saved-state";
+const SAVED_STATE_KEY: &str = "bytes";
+
+/// Takes the bytes the scene was last saved with: `None` on a fresh start, and once taken. They are
+/// there before the app's launch callback runs, so the app can take them before it draws.
+pub fn take_restored_state() -> Option<Vec<u8>> {
+    SAVED_STATE.with_borrow_mut(|state| state.restored.take())
+}
+
+/// Sets what the scene is saved with whenever UIKit asks, as it does when the app goes to the
+/// background: the bytes `save` returns, or nothing for `None`.
+pub fn set_save_state(save: impl Fn() -> Option<Vec<u8>> + 'static) {
+    SAVED_STATE.with_borrow_mut(|state| state.save = Some(Rc::new(save)));
+}
+
+fn saved_activity() -> Option<Retained<NSUserActivity>> {
+    let save = SAVED_STATE.with_borrow(|state| state.save.clone())?;
+    Some(activity_with_bytes(&save()?))
+}
+
+fn activity_with_bytes(bytes: &[u8]) -> Retained<NSUserActivity> {
+    let activity = NSUserActivity::initWithActivityType(
+        NSUserActivity::alloc(),
+        &NSString::from_str(SAVED_STATE_ACTIVITY),
+    );
+    let key = NSString::from_str(SAVED_STATE_KEY);
+    let user_info = NSDictionary::<NSString, NSData>::from_retained_objects(
+        &[&*key],
+        &[NSData::with_bytes(bytes)],
+    );
+    // SAFETY: a dictionary of strings to data is one of objects, and both are types a user
+    // activity stores.
+    unsafe {
+        let user_info: Retained<NSDictionary> = Retained::cast_unchecked(user_info);
+        activity.setUserInfo(Some(&user_info));
+    }
+    activity
+}
+
+fn bytes_in_activity(activity: &NSUserActivity) -> Option<Vec<u8>> {
+    if activity.activityType().to_string() != SAVED_STATE_ACTIVITY {
+        return None;
+    }
+    let bytes = activity
+        .userInfo()?
+        .objectForKey(&NSString::from_str(SAVED_STATE_KEY))?;
+    Some(bytes.downcast::<NSData>().ok()?.to_vec())
 }
 
 pub(super) fn current_platform() -> Option<Rc<IosPlatformState>> {
@@ -301,7 +358,7 @@ define_class!(
         fn will_connect(
             &self,
             scene: &UIScene,
-            _session: &UISceneSession,
+            session: &UISceneSession,
             options: &SceneConnectionOptions,
         ) {
             let Some(scene) = scene.downcast_ref::<UIWindowScene>() else {
@@ -316,6 +373,9 @@ define_class!(
                 return;
             }
             *application.scene.borrow_mut() = Some(scene.retain());
+            if let Some(bytes) = session.stateRestorationActivity().and_then(|activity| bytes_in_activity(&activity)) {
+                SAVED_STATE.with_borrow_mut(|state| state.restored = Some(bytes));
+            }
             application.finish_launching();
             // UIKit can reconnect a scene without restarting the Rust application.
             application.with_windows(|window| window.attach_to_scene(scene));
@@ -388,6 +448,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method_id(stateRestorationActivityForScene:))]
+        fn state_restoration_activity(&self, scene: &UIScene) -> Option<Retained<NSUserActivity>> {
+            self.platform_for_scene(scene).and_then(|_| saved_activity())
+        }
+
         #[unsafe(method(scene:continueUserActivity:))]
         fn continue_user_activity(&self, scene: &UIScene, activity: &NSUserActivity) {
             if let Some(platform) = self.platform_for_scene(scene) {
@@ -412,6 +477,20 @@ impl SceneDelegate {
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn saved_bytes_come_back_from_the_scenes_activity_alone() {
+        assert!(saved_activity().is_none(), "the app saves nothing yet");
+        set_save_state(|| Some(b"state".to_vec()));
+        let activity = saved_activity().unwrap();
+        assert_eq!(bytes_in_activity(&activity).as_deref(), Some(&b"state"[..]));
+
+        let other = NSUserActivity::initWithActivityType(
+            NSUserActivity::alloc(),
+            &NSString::from_str("com.example.other"),
+        );
+        assert_eq!(bytes_in_activity(&other), None);
+    }
 
     #[test]
     fn browsing_activity_delivers_url_without_losing_query_or_fragment() {
