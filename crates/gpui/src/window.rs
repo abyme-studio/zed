@@ -2743,7 +2743,7 @@ pub struct DispatchEventResult {
 /// Asks the scroll containers under the pointer whether one can scroll further by `delta`
 /// ([`Window::on_scroll_room`]).
 struct ScrollRoom {
-    delta: ScrollDelta,
+    delta: Cell<ScrollDelta>,
     found: Cell<bool>,
 }
 
@@ -6876,9 +6876,31 @@ impl Window {
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, _: DispatchPhase, window: &mut Window, cx: &mut App| {
                 if let Some(room) = event.downcast_ref::<ScrollRoom>()
-                    && has_room(room.delta, window, cx)
+                    && !room.delta.get().pixel_delta(px(1.)).is_zero()
+                    && has_room(room.delta.get(), window, cx)
                 {
                     room.found.set(true);
+                }
+            },
+        )));
+    }
+
+    /// Register what stands between the scroll containers on this node and the question
+    /// [`Self::on_scroll_room`] answers: it returns the delta that the listeners registered before
+    /// it are asked about, as one of [`Self::on_scroll_event`] returns the delta they scroll by.
+    /// Whoever holds a scroll back there holds the question back here.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn on_scroll_room_asked(
+        &mut self,
+        pass: impl Fn(ScrollDelta, &mut Window, &mut App) -> ScrollDelta + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        self.next_frame.mouse_listeners.push(Some(Box::new(
+            move |event: &dyn Any, _: DispatchPhase, window: &mut Window, cx: &mut App| {
+                if let Some(room) = event.downcast_ref::<ScrollRoom>() {
+                    room.delta.set(pass(room.delta.get(), window, cx));
                 }
             },
         )));
@@ -7302,6 +7324,10 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        // Before anybody hears the finger: the step that closes the fling's scroll is not of it.
+        if event.phase == crate::TouchPhase::Started {
+            self.end_glide_not_caught(event.position, cx);
+        }
         self.mouse_position = event.position;
         cx.propagate_event = true;
         self.dispatch_mouse_event(&event, cx);
@@ -7333,9 +7359,6 @@ impl Window {
                 self.claimed_touches.remove(index);
             }
             return;
-        }
-        if event.phase == crate::TouchPhase::Started {
-            self.end_glide_not_caught(event.position, cx);
         }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
@@ -7373,7 +7396,7 @@ impl Window {
 
     /// A finger that comes down on content still gliding catches it, and is no tap. One that comes
     /// down on anything else is a touch as any: beside what glides, or where that stands at its end
-    /// or creeps too slowly to be seen. The fling ends all the same, before the recognizer hears it.
+    /// or creeps. The fling ends all the same, before the recognizer hears the finger.
     fn end_glide_not_caught(&mut self, touch: Point<Pixels>, cx: &mut App) {
         let caught = self
             .touch_gestures
@@ -7381,13 +7404,13 @@ impl Window {
             .is_some_and(|(position, step)| {
                 let step = ScrollDelta::Pixels(step);
                 self.mouse_position = position;
-                let gliding = self.scroller_with_room(step, cx);
+                let gliding = self.scroller_with_room(step, None, cx);
                 self.mouse_position = touch;
-                gliding.is_some() && gliding == self.scroller_with_room(step, cx)
+                // Asked of that one alone: the finger may be on a smaller one inside it.
+                gliding.is_some() && self.scroller_with_room(step, gliding, cx).is_some()
             });
         if !caught && let Some(ended) = self.touch_gestures.end_glide() {
             self.dispatch_recognized_touch_gesture(ended, cx);
-            self.mouse_position = touch;
         }
     }
 
@@ -7486,12 +7509,17 @@ impl Window {
     /// Whether something under the pointer can scroll further by `delta`, along the axis it
     /// mostly goes: a swipe down that strays a pixel sideways is one down.
     fn has_room_to_scroll(&mut self, delta: ScrollDelta, cx: &mut App) -> bool {
-        self.scroller_with_room(delta, cx).is_some()
+        self.scroller_with_room(delta, None, cx).is_some()
     }
 
     /// The innermost scroll container that can ([`Self::has_room_to_scroll`]), by its listener's
-    /// place in the rendered frame.
-    fn scroller_with_room(&mut self, delta: ScrollDelta, cx: &mut App) -> Option<usize> {
+    /// place in the rendered frame. With `only`, that one or none.
+    fn scroller_with_room(
+        &mut self,
+        delta: ScrollDelta,
+        only: Option<usize>,
+        cx: &mut App,
+    ) -> Option<usize> {
         let mostly = |x: f32, y: f32| if x.abs() > y.abs() { (x, 0.) } else { (0., y) };
         let delta = match delta {
             ScrollDelta::Pixels(delta) => {
@@ -7507,7 +7535,7 @@ impl Window {
             .rendered_frame
             .hit_test(self.mouse_position(), self.scale_factor());
         let room = ScrollRoom {
-            delta,
+            delta: Cell::new(delta),
             found: Cell::new(false),
         };
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
@@ -7515,7 +7543,7 @@ impl Window {
         for (index, listener) in mouse_listeners.iter_mut().enumerate().rev() {
             let Some(listener) = listener else { continue };
             listener(&room, DispatchPhase::Bubble, self, cx);
-            if room.found.get() {
+            if room.found.take() && only.is_none_or(|only| only == index) {
                 scroller = Some(index);
                 break;
             }
@@ -9536,14 +9564,14 @@ mod tests {
 
     use crate::{
         AnyWindowHandle, App, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds,
-        ContentMask, Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload,
-        ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _,
-        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-        Render, RequestFrameOptions, ScaledPixels, ScrollHandle, StatefulInteractiveElement as _,
-        Styled, TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
-        UnderlineStyle, Window, WindowAppearance, WindowOptions, canvas, div, hsla, point, px,
-        size,
+        ContentMask, Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty,
+        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
+        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
+        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels, ScrollHandle,
+        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
+        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
+        WindowOptions, canvas, div, hsla, point, px, size,
     };
     use scheduler::Instant;
 
@@ -11613,7 +11641,8 @@ mod tests {
         assert_eq!(seen.downs, 0);
     }
 
-    /// A list of 1,000 px in a view of 100, over a bar of 100 that does not scroll.
+    /// A list of 1,000 px in a view of 100, over a bar of 100 that does not scroll. From 120 px to
+    /// 220 in the list is a box that scrolls by itself.
     struct GlidingList {
         scroll: ScrollHandle,
         clicks: Rc<RefCell<Vec<&'static str>>>,
@@ -11644,7 +11673,17 @@ mod tests {
                                 .id("row")
                                 .h(px(1000.))
                                 .w_full()
-                                .on_click(click("row")),
+                                .pt(px(120.))
+                                .on_click(click("row"))
+                                .child(
+                                    div()
+                                        .id("box")
+                                        .h(px(100.))
+                                        .w_full()
+                                        .overflow_y_scroll()
+                                        .child(div().h(px(500.)).w_full())
+                                        .on_click(click("box")),
+                                ),
                         ),
                 )
                 .child(
@@ -11667,56 +11706,62 @@ mod tests {
             move |_, _| GlidingList { scroll, clicks }
         });
         cx.run_until_parked();
-        window
-            .update(cx, |_, window, cx| {
-                scroll.set_offset(point(px(0.), px(from)));
-                window.refresh();
-                window.draw(cx).clear(cx);
-                let read = Instant::now() - Duration::from_millis(100);
-                let mut send = |id, phase, y: f32, at: u64| {
-                    window.dispatch_event(
-                        TouchEvent {
-                            id: TouchId(id),
-                            phase,
-                            position: point(px(10.), px(y)),
-                            time: Some(read + Duration::from_millis(at)),
-                            ..Default::default()
-                        }
-                        .to_platform_input(),
-                        cx,
-                    );
-                };
-                send(1, TouchPhase::Started, 90., 0);
-                for step in 1..=5 {
-                    send(1, TouchPhase::Moved, 90. - 14. * step as f32, 8 * step);
-                }
-                send(1, TouchPhase::Ended, 20., 44);
-                assert!(window.touch_gestures.has_momentum());
-                window.draw(cx).clear(cx);
-                let mut send = |phase| {
-                    window.dispatch_event(
-                        TouchEvent {
-                            id: TouchId(2),
-                            phase,
-                            position: point(px(10.), px(tap)),
-                            ..Default::default()
-                        }
-                        .to_platform_input(),
-                        cx,
-                    );
-                };
-                send(TouchPhase::Started);
-                send(TouchPhase::Ended);
-                assert!(!window.touch_gestures.has_momentum());
-            })
-            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            scroll.set_offset(point(px(0.), px(from)));
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let read = Instant::now() - Duration::from_millis(100);
+            let mut send = |id, phase, y: f32, at: u64| {
+                window.dispatch_event(
+                    TouchEvent {
+                        id: TouchId(id),
+                        phase,
+                        position: point(px(10.), px(y)),
+                        time: Some(read + Duration::from_millis(at)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+            send(1, TouchPhase::Started, 90., 0);
+            for step in 1..=5 {
+                send(1, TouchPhase::Moved, 90. - 14. * step as f32, 8 * step);
+            }
+            send(1, TouchPhase::Ended, 20., 44);
+            assert!(window.touch_gestures.has_momentum());
+            window.draw(cx).clear(cx);
+            let mut send = |phase| {
+                window.dispatch_event(
+                    TouchEvent {
+                        id: TouchId(2),
+                        phase,
+                        position: point(px(10.), px(tap)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+            send(TouchPhase::Started);
+            send(TouchPhase::Ended);
+            assert!(!window.touch_gestures.has_momentum());
+        })
+        .unwrap();
         let clicks = clicks.borrow().clone();
         clicks
     }
 
     #[gpui::test]
     fn a_finger_on_a_list_that_glides_stops_it_and_is_no_tap(cx: &mut TestAppContext) {
-        assert!(tap_after_swipe(cx, 0., 50.).is_empty());
+        assert!(tap_after_swipe(cx, 0., 20.).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_finger_on_a_box_in_a_list_that_glides_stops_the_list_and_is_no_tap(
+        cx: &mut TestAppContext,
+    ) {
+        assert!(tap_after_swipe(cx, 0., 90.).is_empty());
     }
 
     #[gpui::test]

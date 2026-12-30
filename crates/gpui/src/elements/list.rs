@@ -943,7 +943,8 @@ impl StateInner {
             return scroll_top > px(0.);
         }
         let padding = self.last_padding.unwrap_or_default();
-        scroll_top < self.items.summary().height + padding.top + padding.bottom - height
+        // At its end the two differ by what rounding makes of a long list's heights.
+        scroll_top + px(0.5) < self.items.summary().height + padding.top + padding.bottom - height
     }
 
     fn logical_scroll_top(&self) -> ListOffset {

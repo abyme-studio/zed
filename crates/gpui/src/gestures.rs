@@ -502,7 +502,8 @@ const MAX_FLING_VELOCITY: f32 = 8000.;
 /// of its own.)
 const MOMENTUM_STOP_VELOCITY: f32 = 10.;
 
-/// How far a fling must go in the next [`GLIDE_FRAME`] for a person to see it move, in pixels.
+/// How far a fling must go in the next [`GLIDE_FRAME`] for a finger to catch it, in pixels: slower,
+/// at under 60 a second, it is all but still, and a finger that comes down means what it is on.
 const GLIDE_SEEN: f32 = 1.;
 const GLIDE_FRAME: Duration = Duration::from_nanos(16_666_667);
 
@@ -1201,7 +1202,7 @@ impl TouchGestureRecognizer {
     }
 
     /// The fling in progress: where its scroll steps hit-test, and its next step. `None` when
-    /// there is none, or it creeps on too slowly to be seen.
+    /// there is none, or it only creeps on ([`GLIDE_SEEN`]).
     pub(crate) fn seen_glide(&self) -> Option<(Point<Pixels>, Point<Pixels>)> {
         self.seen_glide_at(Instant::now())
     }
