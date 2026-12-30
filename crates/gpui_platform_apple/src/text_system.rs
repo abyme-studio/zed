@@ -15,7 +15,7 @@ use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
-    geometry::CGPoint,
+    geometry::{CGAffineTransform, CGPoint},
 };
 use core_text::{
     font::{CTFont, CTFontNameSpecifier},
@@ -47,7 +47,7 @@ use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui_util::font_data_cache::FontDataCache;
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
-use pathfinder_geometry::{rect::RectF, vector::Vector2F};
+use pathfinder_geometry::{rect::RectF, transform2d::Transform2F, vector::Vector2F};
 use smallvec::SmallVec;
 use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
 
@@ -146,6 +146,17 @@ struct LoadedFont {
     font: FontKitFont,
     face_info: FontFaceInfo,
     weight_axis: Option<WeightAxis>,
+    /// Whether an upright face is drawn slanted, for a family with no italic one.
+    slanted: bool,
+}
+
+/// How far an upright face is slanted for a family with no italic one, in degrees, as Skia and
+/// browsers do.
+const SYNTHETIC_SLANT: CGFloat = 14.;
+
+/// Core Graphics' y points up, so the top of a glyph moves to the right.
+fn slant() -> CGAffineTransform {
+    CGAffineTransform::new(1., 0., SYNTHETIC_SLANT.to_radians().tan(), 1., 0., 0.)
 }
 
 struct AppleTextSystemState {
@@ -159,6 +170,8 @@ struct AppleTextSystemState {
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     /// The source face includes its features and fallbacks. The coordinate is clamped.
     variations: FxHashMap<(FontId, u64), FontId>,
+    /// The fonts that draw an upright one slanted, by its id.
+    slanted_font_ids: FxHashMap<FontId, FontId>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -185,6 +198,7 @@ impl AppleTextSystem {
                 font_ids_by_postscript_name: FxHashMap::default(),
                 font_ids_by_font_key: FxHashMap::default(),
                 variations: FxHashMap::default(),
+                slanted_font_ids: FxHashMap::default(),
                 tab_paragraph_styles: FxHashMap::default(),
                 missing_glyph_sink: None,
             }),
@@ -263,17 +277,26 @@ impl PlatformTextSystem for AppleTextSystem {
                 .map(|font_id| lock.fonts[font_id.0].font.properties())
                 .collect::<SmallVec<[_; 4]>>();
 
+            // Oblique is the upright face slanted, even in a family with an italic one.
+            let style = match font.style {
+                FontStyle::Normal | FontStyle::Oblique => FontStyle::Normal,
+                FontStyle::Italic => FontStyle::Italic,
+            };
             let ix = font_kit::matching::find_best_match(
                 &candidate_properties,
                 &font_kit::properties::Properties {
-                    style: fontkit_style(font.style),
+                    style: fontkit_style(style),
                     weight: fontkit_weight(font.weight),
                     stretch: Default::default(),
                 },
             )?;
 
             let font_id = candidates[ix];
-            let font_id = lock.instance_for_weight(font_id, font.weight);
+            let upright = candidate_properties[ix].style == FontkitStyle::Normal;
+            let mut font_id = lock.instance_for_weight(font_id, font.weight);
+            if upright && font.style != FontStyle::Normal {
+                font_id = lock.slanted(font_id);
+            }
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
@@ -338,11 +361,13 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
-        Ok(bounds_from_rect(
-            self.state.read().fonts[font_id.0]
-                .font
-                .typographic_bounds(glyph_id.0)?,
-        ))
+        let LoadedFont { font, slanted, .. } = &self.state.read().fonts[font_id.0];
+        let bounds = font.typographic_bounds(glyph_id.0)?;
+        Ok(bounds_from_rect(if *slanted {
+            Transform2F::row_major(1., slant().c as f32, 0., 0., 1., 0.) * bounds
+        } else {
+            bounds
+        }))
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
@@ -542,9 +567,32 @@ impl AppleTextSystemState {
                 face_info: font_face_info(&font),
                 font,
                 weight_axis,
+                slanted: false,
             });
         }
         Ok(font_ids)
+    }
+
+    /// The font that draws `font_id`, an upright one, slanted. Its glyphs and their advances are the
+    /// upright ones.
+    fn slanted(&mut self, font_id: FontId) -> FontId {
+        *self.slanted_font_ids.entry(font_id).or_insert_with(|| {
+            let LoadedFont {
+                font,
+                face_info,
+                weight_axis,
+                slanted: _,
+            } = &self.fonts[font_id.0];
+            let slanted = LoadedFont {
+                font: font.clone(),
+                face_info: face_info.clone(),
+                weight_axis: *weight_axis,
+                slanted: true,
+            };
+            let slanted_id = FontId(self.fonts.len());
+            self.fonts.push(slanted);
+            slanted_id
+        })
     }
 
     fn instance_for_weight(&mut self, font_id: FontId, weight: FontWeight) -> FontId {
@@ -564,6 +612,7 @@ impl AppleTextSystemState {
                     font: axis.apply(&source.font),
                     face_info: source.face_info.clone(),
                     weight_axis: Some(axis),
+                    slanted: false,
                 });
                 id
             })
@@ -599,6 +648,7 @@ impl AppleTextSystemState {
                 face_info: font_face_info(&font),
                 font,
                 weight_axis: None,
+                slanted: false,
             });
             font_id
         }
@@ -629,6 +679,11 @@ impl AppleTextSystem {
             kCTFontOrientationDefault,
             &[params.glyph_id.0 as CGGlyph],
         );
+        let rect = if self.state.read().fonts[params.font_id.0].slanted {
+            rect.apply_transform(&slant())
+        } else {
+            rect
+        };
         // Core Text's y axis points up. Flip it, round outward in device pixels,
         // and leave one pixel on each side for antialiasing.
         let scale = CGFloat::from(params.scale_factor);
@@ -720,6 +775,9 @@ impl AppleTextSystem {
                 cx.set_gray_fill_color(luminance, 1.0);
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
+            }
+            if self.state.read().fonts[params.font_id.0].slanted {
+                cx.concat_ctm(slant());
             }
             self.raster_font(params).draw_glyphs(
                 &[params.glyph_id.0 as CGGlyph],
