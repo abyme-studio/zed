@@ -382,6 +382,8 @@ mod tests {
         // Changing the configuration forwards the new value.
         let updated = TextInputConfiguration {
             suggestions: true,
+            input_mode: crate::TextInputMode::Verbatim,
+            autocomplete: "one-time-code".into(),
             ..custom
         };
         view.update(cx, {

@@ -3029,6 +3029,40 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// The kind of software keyboard to show for the text.
+    pub input_mode: TextInputMode,
+    /// What the text is for autofill, as a value of HTML's `autocomplete` attribute, or empty.
+    /// Each platform reads the tokens it knows.
+    pub autocomplete: SharedString,
+}
+
+/// The kind of software keyboard a text region asks for.
+///
+/// The variants are the HTML `inputmode` attribute's value set
+/// (<https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute>),
+/// which maps onto Android's `InputType` classes and iOS's `UIKeyboardType`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInputMode {
+    /// The platform's ordinary text keyboard.
+    #[default]
+    Text,
+    /// No software keyboard, where the platform allows it; others show the one for text.
+    None,
+    /// Digits and a decimal separator.
+    Decimal,
+    /// Digits alone.
+    Numeric,
+    /// A telephone keypad.
+    Tel,
+    /// Text, for a search query.
+    Search,
+    /// Text, for an email address.
+    Email,
+    /// Text, for a URL.
+    Url,
+    /// Text taken as it is typed, for a terminal: a keyboard that neither suggests nor corrects.
+    /// This isn't one of the attribute's values.
+    Verbatim,
 }
 
 /// Automatic capitalization applied by software keyboards.
