@@ -2,6 +2,7 @@
 
 mod cosmic_text_system;
 mod wgpu_atlas;
+mod wgpu_blur;
 mod wgpu_context;
 mod wgpu_renderer;
 

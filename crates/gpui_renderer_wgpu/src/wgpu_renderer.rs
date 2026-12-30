@@ -1,3 +1,4 @@
+use crate::wgpu_blur::BackdropBlurs;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -26,10 +27,22 @@ const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders_storage.wgsl"),
 );
 
+const BLUR_STORAGE_BUFFER_SHADERS: &str = concat!(
+    include_str!("shaders.wgsl"),
+    include_str!("shaders_storage.wgsl"),
+    include_str!("shaders_blur.wgsl"),
+);
+
 /// Shader variant for adapters without storage buffers (WebGL2 and some OpenGL ES drivers).
 const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_webgl.wgsl"),
+);
+
+const BLUR_WEBGL_SHADERS: &str = concat!(
+    include_str!("shaders.wgsl"),
+    include_str!("shaders_webgl.wgsl"),
+    include_str!("shaders_blur.wgsl"),
 );
 
 /// Subpixel text rendering requires dual-source blending, so it gets its own variants.
@@ -226,8 +239,9 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// The format the pipelines draw into, for creating offscreen render targets.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    /// Made at the first frame with a backdrop blur.
+    backdrop_blurs: Option<BackdropBlurs>,
+    /// The format the pipelines draw into.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -519,7 +533,9 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Backdrop blurs copy out of the frame, where the surface allows it.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
             format: formats.texture,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1376,7 +1392,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+            backdrop_blurs: None,
             target_format,
             max_texture_size,
         }
@@ -1391,10 +1407,8 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
-        #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-        {
-            self.target_format = surface_format;
-        }
+        self.target_format = surface_format;
+        self.backdrop_blurs = None;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1489,7 +1503,18 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
+        let mut backdrop_blurs = self.prepare_backdrop_blurs(scene, frame_view);
+        // A blur reads what is drawn under it, so a pass ends at each batch of them, and the opaque
+        // quads are drawn in parts, each up to the next blur, with the depth kept between passes.
+        let mut quad_cuts = if backdrop_blurs.is_some() {
+            scene.quads_before_backdrop_blurs()
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        let quad_count = scene.quads.len();
+        let keeps_depth = backdrop_blurs.is_some();
+        self.ensure_depth_texture(size, keeps_depth);
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1526,7 +1551,11 @@ impl WgpuRendererCore {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if keeps_depth {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -1537,10 +1566,11 @@ impl WgpuRendererCore {
             }
             pass.set_bind_group(0, &instance_bindings.globals, &[]);
 
+            let mut opaque_quads_end = quad_cuts.next().unwrap_or(quad_count);
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
+                opaque_instances(0..opaque_quads_end, quad_count),
                 &mut pass,
             );
 
@@ -1638,6 +1668,62 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
+                    PrimitiveBatch::BackdropBlurs(range) => {
+                        let Some(backdrop_blurs) = &mut backdrop_blurs else {
+                            continue;
+                        };
+                        if let Some(queries) = queries.as_deref_mut() {
+                            queries.pass_ending(&mut pass);
+                        }
+                        drop(pass);
+                        for blur in &scene.backdrop_blurs[range] {
+                            backdrop_blurs.run(
+                                &self.resources.queue,
+                                &mut encoder,
+                                frame_view,
+                                &instance_bindings.globals,
+                                blur,
+                            );
+                        }
+                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("main_pass_after_blur"),
+                            timestamp_writes: queries
+                                .as_deref_mut()
+                                .and_then(|queries| queries.timestamp_writes()),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: frame_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: depth_view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
+                            ..Default::default()
+                        });
+                        if let Some(queries) = queries.as_deref_mut() {
+                            queries.pass_began(&mut pass);
+                        }
+                        pass.set_bind_group(0, &instance_bindings.globals, &[]);
+                        let start = opaque_quads_end;
+                        opaque_quads_end = quad_cuts.next().unwrap_or(quad_count);
+                        self.draw_instances(
+                            &instance_bindings.quads,
+                            &self.resources().pipelines.opaque_quads,
+                            opaque_instances(start..opaque_quads_end, quad_count),
+                            &mut pass,
+                        );
+                    }
                 }
             }
             if let Some(queries) = queries {
@@ -1645,22 +1731,65 @@ impl WgpuRendererCore {
             }
         }
 
+        if backdrop_blurs.is_some() {
+            self.backdrop_blurs = backdrop_blurs;
+        }
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    /// What draws the scene's backdrop blurs. `None` without any, and where the target can't be
+    /// read, which leaves what is under them sharp.
+    fn prepare_backdrop_blurs(
+        &mut self,
+        scene: &Scene,
+        target_view: &wgpu::TextureView,
+    ) -> Option<BackdropBlurs> {
+        let target = target_view.texture();
+        if scene.backdrop_blurs.is_empty()
+            || !target.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        {
+            return None;
+        }
+        let device = &self.resources.device;
+        let format = self.target_format;
+        let mut backdrop_blurs = self.backdrop_blurs.take().unwrap_or_else(|| {
+            let globals_layout = &self.resources.bind_group_layouts.globals;
+            let shaders = if self.uses_texture_instance_data {
+                BLUR_WEBGL_SHADERS
+            } else {
+                BLUR_STORAGE_BUFFER_SHADERS
+            };
+            BackdropBlurs::new(device, format, globals_layout, shaders)
+        });
+        backdrop_blurs.begin(
+            device,
+            format,
+            scene.backdrop_blurs.len(),
+            target.width(),
+            target.height(),
+        );
+        Some(backdrop_blurs)
+    }
+
+    /// A depth buffer of `size`. One that is `kept` from pass to pass can't be transient.
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, kept: bool) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.width() == width
             && depth_texture.texture.height() == height
+            && !(kept
+                && depth_texture
+                    .texture
+                    .usage()
+                    .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT))
         {
             return;
         }
-        let usage = if self.transient_attachments {
+        let usage = if self.transient_attachments && !kept {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -2921,6 +3050,12 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// The opaque quad shader draws instance `i` as quad `quad_count - 1 - i`, front to back, so
+/// `quads` are the instances counted from the end.
+fn opaque_instances(quads: Range<usize>, quad_count: usize) -> Range<u32> {
+    instance_range(quad_count - quads.end..quad_count - quads.start)
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn create_surface(
     instance: &wgpu::Instance,
@@ -3116,6 +3251,15 @@ mod tests {
     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
         assert!(!WEBGL_SHADERS.contains("var<storage"));
         validate_wgsl(WEBGL_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn blur_shaders_are_valid_wgsl() {
+        validate_wgsl(
+            BLUR_STORAGE_BUFFER_SHADERS,
+            naga::valid::Capabilities::empty(),
+        );
+        validate_wgsl(BLUR_WEBGL_SHADERS, naga::valid::Capabilities::empty());
     }
 
     #[test]

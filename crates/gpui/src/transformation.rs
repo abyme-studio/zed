@@ -150,6 +150,12 @@ impl TransformationMatrix {
         (self.keeps_upright() && x == y && x > 0. && x != 1.).then_some(x)
     }
 
+    /// How much longer it draws a length, on average over all directions.
+    pub(crate) fn length_scale(&self) -> f32 {
+        let [[xx, xy], [yx, yy]] = self.rotation_scale;
+        (xx * yy - xy * yx).abs().sqrt()
+    }
+
     /// Whether what was upright stays so: nothing is turned or slanted.
     pub(crate) fn keeps_upright(&self) -> bool {
         let [[_, xy], [yx, _]] = self.rotation_scale;

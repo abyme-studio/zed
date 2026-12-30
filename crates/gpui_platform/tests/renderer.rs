@@ -699,6 +699,64 @@ fn an_image_is_grayed_and_dimmed() -> Result<()> {
     Ok(())
 }
 
+/// A blur softens what was drawn before it, inside its box, corners and clip, and nothing else.
+#[test]
+fn a_backdrop_blur_softens_only_what_is_under_it() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    // White on the left half, black on the right, and the box over their edge. Its right quarter
+    // is cut off by a clip.
+    scene.insert_primitive(solid_quad(0., 0., 32., 64., gpui::white()));
+    let around = Clip::new(TransformationMatrix::unit()).context("no inverse")?;
+    let cut = solid_quad(0., 0., 40., 64., gpui::white()).bounds;
+    let clip = scene.insert_clip(around.to_bounds(cut, Corners::default()));
+    let quad = solid_quad(16., 16., 32., 32., gpui::red());
+    let blur = gpui::BackdropBlur {
+        order: 0,
+        radius: ScaledPixels(8.),
+        bounds: quad.bounds,
+        content_mask: ContentMask {
+            bounds: solid_quad(0., 0., 64., 64., gpui::white()).bounds,
+            clip,
+            ..Default::default()
+        },
+        corner_radii: Corners::all(ScaledPixels(8.)),
+    };
+    // In one layer with the blur, below and above it.
+    scene.push_layer();
+    scene.insert_primitive(solid_quad(33., 30., 2., 4., gpui::white()));
+    scene.insert_primitive(blur);
+    scene.insert_primitive(solid_quad(20., 40., 4., 4., gpui::red()));
+    scene.pop_layer();
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    let red = |x, y| rgba_pixel(&image, x, y)[0];
+    assert!(
+        (40..230).contains(&red(30, 24)),
+        "soft inside: {}",
+        red(30, 24)
+    );
+    assert!(
+        (20..200).contains(&red(34, 24)),
+        "soft inside: {}",
+        red(34, 24)
+    );
+    assert!(
+        red(34, 32) < 230,
+        "what is below in the layer is blurred: {}",
+        red(34, 32)
+    );
+    assert_eq!((red(31, 8), red(32, 8)), (255, 0), "sharp outside the box");
+    assert_eq!(
+        (red(44, 32), red(17, 17)),
+        (0, 255),
+        "sharp outside its clip and corners"
+    );
+    let above = [(20, 40), (23, 43)].map(|(x, y)| rgba_pixel(&image, x, y));
+    assert_eq!(above, [RED, RED], "what is above is not blurred");
+    Ok(())
+}
+
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
     Size {
         width: DevicePixels(width),
