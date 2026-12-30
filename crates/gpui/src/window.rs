@@ -1456,6 +1456,7 @@ pub struct Window {
     keyboard_hides_hover: bool,
     redraws_views_alone: bool,
     touch_gestures: TouchGestureRecognizer,
+    catches_fling: Option<Box<dyn Fn(&Window, &App) -> bool>>,
     /// What the scroll listeners run so far left of the scroll being dispatched, when one that
     /// says so ran ([`Self::on_scroll_event`]).
     scroll_left: Option<crate::ScrollDelta>,
@@ -2695,6 +2696,7 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            catches_fling: None,
             scroll_left: None,
             claimed_touches: Vec::new(),
             touch_prediction_enabled: true,
@@ -4158,6 +4160,15 @@ impl Window {
     /// ([`FocusHandle::within_focused`], `in_focus`).
     pub fn set_redraws_views_alone(&mut self, alone: bool) {
         self.redraws_views_alone = alone;
+    }
+
+    /// Sets what says whether the finger that comes down now, at [`Self::mouse_position`], is on
+    /// what a fling still moves. Such a finger catches the fling and is no tap; any other is a touch
+    /// as any, so a tap beside what glides, or on what stands at its end, is one. It is asked only
+    /// while the fling is seen to move, not as it creeps to its stop. By default every finger catches
+    /// a fling, wherever it comes down, until the fling's time is over.
+    pub fn set_catches_fling(&mut self, catches: impl Fn(&Window, &App) -> bool + 'static) {
+        self.catches_fling = Some(Box::new(catches));
     }
 
     /// Whether nothing is hovered because the keyboard was the last input.
@@ -7343,6 +7354,10 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        // Before anybody hears the finger: the step that closes the fling's scroll is not of it.
+        if event.phase == crate::TouchPhase::Started {
+            self.end_fling_not_caught(event.position, cx);
+        }
         self.mouse_position = event.position;
         cx.propagate();
         self.dispatch_mouse_event(&event, cx);
@@ -7406,6 +7421,24 @@ impl Window {
         }
         if self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
+        }
+    }
+
+    /// Asks [`Self::set_catches_fling`]'s question of a finger that comes down at `touch`. A fling it
+    /// does not catch ends all the same, before the recognizer hears the finger.
+    fn end_fling_not_caught(&mut self, touch: Point<Pixels>, cx: &mut App) {
+        if !self.touch_gestures.has_momentum() {
+            return;
+        }
+        let Some(catches) = self.catches_fling.take() else {
+            return;
+        };
+        self.mouse_position = touch;
+        self.mouse_hit_test = self.rendered_frame.hit_test(touch, self.scale_factor);
+        let caught = self.touch_gestures.is_seen_gliding() && catches(self, cx);
+        self.catches_fling = Some(catches);
+        if !caught && let Some(ended) = self.touch_gestures.end_glide() {
+            self.dispatch_recognized_touch_gesture(ended, cx);
         }
     }
 
@@ -12339,6 +12372,97 @@ mod tests {
         assert_eq!(seen.scrolls.first(), Some(&TouchPhase::Started));
         assert_eq!(seen.scrolls.last(), Some(&TouchPhase::Cancelled));
         assert_eq!(seen.downs, 0);
+    }
+
+    /// A list of 1,000 px in a view of 200, over a bar of 100 that does not scroll.
+    struct FlungList {
+        scroll: crate::ScrollHandle,
+        clicks: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for FlungList {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let click = |name: &'static str| {
+                let clicks = self.clicks.clone();
+                move |_: &crate::ClickEvent, _: &mut Window, _: &mut crate::App| {
+                    clicks.borrow_mut().push(name)
+                }
+            };
+            let list = div()
+                .id("list")
+                .flex_none()
+                .h(px(200.))
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(div().id("row").h(px(1000.)).w_full().on_click(click("row")));
+            let bar = div()
+                .id("bar")
+                .flex_none()
+                .h(px(100.))
+                .w_full()
+                .on_click(click("bar"));
+            div().flex().flex_col().size_full().child(list).child(bar)
+        }
+    }
+
+    /// Swipes the list up at speed, then at once taps at `tap`: what was clicked.
+    fn tap_after_swipe(cx: &mut TestAppContext, asks: bool, tap: f32) -> Vec<&'static str> {
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |window, _| {
+                if asks {
+                    window.set_catches_fling(|window, _| window.mouse_position().y < px(200.));
+                }
+                FlungList {
+                    scroll: crate::ScrollHandle::new(),
+                    clicks,
+                }
+            }
+        });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let read = gpui_scheduler::Instant::now() - Duration::from_millis(100);
+            let mut send = |window: &mut Window, id, phase, y: f32, at: Option<u64>| {
+                window.dispatch_event(
+                    TouchEvent {
+                        id: TouchId(id),
+                        phase,
+                        position: point(px(10.), px(y)),
+                        timestamp: at.map(|at| read + Duration::from_millis(at)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+            send(window, 1, TouchPhase::Started, 90., Some(0));
+            for step in 1..=5 {
+                let y = 90. - 14. * step as f32;
+                send(window, 1, TouchPhase::Moved, y, Some(8 * step));
+            }
+            send(window, 1, TouchPhase::Ended, 20., Some(44));
+            assert!(window.touch_gestures.has_momentum());
+            send(window, 2, TouchPhase::Started, tap, None);
+            send(window, 2, TouchPhase::Ended, tap, None);
+            assert!(!window.touch_gestures.has_momentum());
+        })
+        .unwrap();
+        let clicks = clicks.borrow().clone();
+        clicks
+    }
+
+    #[gpui::test]
+    fn a_finger_that_catches_a_fling_is_no_tap(cx: &mut TestAppContext) {
+        assert!(tap_after_swipe(cx, true, 50.).is_empty());
+        assert!(tap_after_swipe(cx, false, 250.).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_finger_that_does_not_catch_a_fling_ends_it_and_is_a_tap(cx: &mut TestAppContext) {
+        assert_eq!(tap_after_swipe(cx, true, 250.), ["bar"]);
     }
 
     #[gpui::test]
