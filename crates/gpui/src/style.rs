@@ -405,6 +405,23 @@ pub enum WordBreak {
     BreakAll,
 }
 
+/// How a wrapped paragraph chooses its breaks, as CSS `text-wrap-style`
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TextWrapStyle {
+    /// Fill each row before breaking
+    #[default]
+    Auto,
+    /// Keep the same number of rows, but wrap at the narrowest width that gives it, so they are
+    /// as even as they can be, as CSS `text-wrap: balance`. For headings and short paragraphs: one
+    /// of more than [`TextWrapStyle::BALANCE_MAX_ROWS`] rows, or a clamped one, wraps as `Auto`
+    Balance,
+}
+
+impl TextWrapStyle {
+    /// The most rows a balanced paragraph has, as in Chrome.
+    pub const BALANCE_MAX_ROWS: usize = 6;
+}
+
 /// How to truncate text that overflows the width of the element
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum TextOverflow {
@@ -467,6 +484,9 @@ pub struct TextStyle {
     /// Where a wrapped row may break
     pub word_break: WordBreak,
 
+    /// How a wrapped paragraph chooses its breaks
+    pub text_wrap_style: TextWrapStyle,
+
     /// The text should be truncated if it overflows the width of the element
     pub text_overflow: Option<TextOverflow>,
 
@@ -495,6 +515,7 @@ impl Default for TextStyle {
             strikethrough: None,
             white_space: WhiteSpace::Normal,
             word_break: WordBreak::Normal,
+            text_wrap_style: TextWrapStyle::Auto,
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
@@ -507,6 +528,7 @@ impl TextStyle {
     pub fn wrap_options(&self) -> WrapOptions {
         WrapOptions {
             word_break: self.word_break,
+            text_wrap_style: self.text_wrap_style,
         }
     }
 

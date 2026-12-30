@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, WordBreak, px};
+use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, TextWrapStyle, WordBreak, px};
 use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,6 +19,8 @@ pub enum TruncateFrom {
 pub struct WrapOptions {
     /// Where a row may break.
     pub word_break: WordBreak,
+    /// How a paragraph chooses among the breaks it may have.
+    pub text_wrap_style: TextWrapStyle,
 }
 
 /// Controls how soft-wrapped continuation lines are indented.

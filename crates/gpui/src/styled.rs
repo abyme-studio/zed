@@ -3,7 +3,7 @@ use crate::{
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
     GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
     SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
-    TextStyleRefinement, UnderlineStyle, WhiteSpace, WordBreak, px, relative, rems,
+    TextStyleRefinement, TextWrapStyle, UnderlineStyle, WhiteSpace, WordBreak, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -115,6 +115,13 @@ pub trait Styled: Sized {
     /// [Docs](https://tailwindcss.com/docs/word-break#break-all)
     fn break_all(mut self) -> Self {
         self.text_style().word_break = Some(WordBreak::BreakAll);
+        self
+    }
+
+    /// Balances the rows of wrapped text, as CSS `text-wrap: balance`.
+    /// [Docs](https://tailwindcss.com/docs/text-wrap#balanced-text-wrapping)
+    fn text_balance(mut self) -> Self {
+        self.text_style().text_wrap_style = Some(TextWrapStyle::Balance);
         self
     }
 

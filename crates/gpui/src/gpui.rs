@@ -309,7 +309,8 @@ pub use style::{
     AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
     GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
     JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
-    TextStyle, TextStyleRefinement, Visibility, WhiteSpace, WordBreak, combine_highlights,
+    TextStyle, TextStyleRefinement, TextWrapStyle, Visibility, WhiteSpace, WordBreak,
+    combine_highlights,
 };
 pub use styled::Styled;
 #[cfg(all(any(feature = "inspector", debug_assertions), not(rust_analyzer)))]

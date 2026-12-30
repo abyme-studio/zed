@@ -1,6 +1,6 @@
 use crate::{
     FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, TextRun,
-    WordBreak, WrapOptions, point, px,
+    TextWrapStyle, WordBreak, WrapOptions, point, px,
 };
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
@@ -10,6 +10,7 @@ use std::{
     cell::RefCell,
     cmp,
     hash::{Hash, Hasher},
+    iter,
     ops::Range,
     sync::{
         Arc,
@@ -526,6 +527,72 @@ impl LineLayout {
         plan.into_boxed_slice()
     }
 
+    fn clusters(&self, plan: &[Break]) -> impl Iterator<Item = PlacedCluster> {
+        let mut starts = self
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run_ix, run)| {
+                run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
+                    (WrapBoundary { run_ix, glyph_ix }, glyph.position.x)
+                })
+            })
+            .zip(plan)
+            .filter(|&(_, &choice)| choice != Break::Continuation)
+            .peekable();
+        iter::from_fn(move || {
+            let ((start, x), &choice) = starts.next()?;
+            let end = starts.peek().map_or(self.width, |((_, x), _)| *x);
+            Some(PlacedCluster {
+                start,
+                choice,
+                x: x..end,
+            })
+        })
+    }
+
+    /// The width of the widest part no row prefers to break in, a word mostly: no wrap width makes
+    /// the rows narrower without cutting one.
+    fn min_content_width(&self, plan: &[Break]) -> Pixels {
+        let mut part_start = Pixels::ZERO;
+        let mut widest = Pixels::ZERO;
+        for PlacedCluster { choice, x, .. } in self.clusters(plan) {
+            if choice == Break::Preferred {
+                part_start = x.start;
+            }
+            if choice != Break::Space {
+                widest = widest.max(x.end - part_start);
+            }
+        }
+        widest
+    }
+
+    /// Wraps at the narrowest width that gives as many rows as `rows`, those of `wrap_width`.
+    fn balance(&self, plan: &[Break], wrap_width: Pixels, rows: WrappedRows) -> WrappedRows {
+        let row_count = rows.boundaries.len() + 1;
+        if !(2..=TextWrapStyle::BALANCE_MAX_ROWS).contains(&row_count) {
+            return rows;
+        }
+        // No width under the line's width over its rows keeps their count, and one under the
+        // widest word cuts it. A narrower width never gives fewer rows.
+        let mut narrowest = rows;
+        let mut fits = wrap_width;
+        let mut too_narrow = (self.width / row_count as f32)
+            .max(self.min_content_width(plan))
+            .min(wrap_width);
+        while fits - too_narrow > px(0.5) {
+            let width = (fits + too_narrow) / 2.;
+            let rows = self.wrap(plan, width, None);
+            if rows.boundaries.len() + 1 == row_count {
+                fits = width;
+                narrowest = rows;
+            } else {
+                too_narrow = width;
+            }
+        }
+        narrowest
+    }
+
     fn wrap(&self, plan: &[Break], wrap_width: Pixels, max_lines: Option<usize>) -> WrappedRows {
         use super::line_wrapper::WrapState;
 
@@ -537,21 +604,12 @@ impl LineLayout {
             run_ix: 0,
             glyph_ix: 0,
         });
-        let mut glyphs = self
-            .runs
-            .iter()
-            .enumerate()
-            .flat_map(|(run_ix, run)| {
-                run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
-                    (WrapBoundary { run_ix, glyph_ix }, glyph.position.x)
-                })
-            })
-            .zip(plan)
-            .filter_map(|((at, x), &choice)| {
-                (choice != Break::Continuation).then_some((at, choice, x))
-            })
-            .peekable();
-        while let Some((boundary, choice, x)) = glyphs.next() {
+        for PlacedCluster {
+            start: boundary,
+            choice,
+            x: Range { start: x, end },
+        } in self.clusters(plan)
+        {
             // A space hangs past the edge, as in CSS: it moves no word down.
             if choice == Break::Space {
                 continue;
@@ -560,10 +618,7 @@ impl LineLayout {
                 wrapping.prefer((boundary, x));
                 preferred_ink_end = ink_end;
             }
-            let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
-            while let Some((start, start_x)) =
-                wrapping.next_break((boundary, x), next_x, wrap_width)
-            {
+            while let Some((start, start_x)) = wrapping.next_break((boundary, x), end, wrap_width) {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && rows.boundaries.len() >= max_lines.saturating_sub(1)
@@ -579,11 +634,18 @@ impl LineLayout {
                 rows.boundaries.push(start);
                 rows.hanging_widths.push(start_x - row_ink_end);
             }
-            ink_end = next_x;
+            ink_end = end;
         }
 
         rows
     }
+}
+
+/// A cluster of glyphs as it stands on the unwrapped line.
+struct PlacedCluster {
+    start: WrapBoundary,
+    choice: Break,
+    x: Range<Pixels>,
 }
 
 /// Where a line's rows end.
@@ -1139,7 +1201,13 @@ impl CachedLine {
         let plan = self.plan.get_or_init(|| {
             line.wrap_plan(text, wrap_options.word_break, &mut scratch.borrow_mut())
         });
-        line.wrap(plan, width, max_lines)
+        let rows = line.wrap(plan, width, max_lines);
+        // A clamped paragraph is not balanced: its hidden rows would move the visible breaks.
+        if wrap_options.text_wrap_style == TextWrapStyle::Balance && max_lines.is_none() {
+            line.balance(plan, width, rows)
+        } else {
+            rows
+        }
     }
 }
 
@@ -2941,13 +3009,39 @@ mod tests {
         let text_system =
             WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
         let starts = |word_break| {
-            let options = WrapOptions { word_break };
+            let options = WrapOptions {
+                word_break,
+                ..Default::default()
+            };
             shaped_row_starts(&text_system, "ab cdefgh", 5., None, options)
         };
         // Normal moves the word to the next row, then breaks it where it overflows.
         assert_eq!(starts(WordBreak::Normal), [3, 8]);
         assert_eq!(starts(WordBreak::BreakAll), [5]);
         assert_eq!(starts(WordBreak::Normal), [3, 8]);
+    }
+
+    #[test]
+    fn balance_evens_the_rows_and_keeps_the_width() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let starts = |text, text_wrap_style, line_clamp| {
+            let options = WrapOptions {
+                text_wrap_style,
+                ..Default::default()
+            };
+            shaped_row_starts(&text_system, text, 12.5, line_clamp, options)
+        };
+        let text = "aa bb cc dd ee";
+        // Auto fills the first row and leaves "ee" alone; balance moves "dd" down.
+        assert_eq!(starts(text, TextWrapStyle::Auto, None), [12]);
+        assert_eq!(starts(text, TextWrapStyle::Balance, None), [9]);
+        // A word that fits stays whole, though a narrower width that cuts it keeps the row count.
+        let long_word = "abcdefghijk bb cc";
+        assert_eq!(starts(long_word, TextWrapStyle::Balance, None), [12]);
+        // One row, or a clamped paragraph, wraps as auto.
+        assert!(starts("aa bb", TextWrapStyle::Balance, None).is_empty());
+        assert_eq!(starts(text, TextWrapStyle::Balance, Some(2)), [12]);
     }
 
     #[test]
