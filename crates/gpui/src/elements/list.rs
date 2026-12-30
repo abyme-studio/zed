@@ -10,7 +10,7 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
+    Overflow, Pixels, Point, ScrollDelta, Size, Style, StyleRefinement, Styled, Window, point, px,
     size,
 };
 use refineable::Refineable as _;
@@ -1673,17 +1673,20 @@ impl Element for List {
         let viewport_size = bounds.size;
         let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                list_state.0.borrow_mut().scroll(
-                    &mut scroll_top,
-                    height,
-                    event.delta.pixel_delta(px(20.), viewport_size).y,
-                    current_view,
-                    window,
-                    cx,
-                )
+        window.on_scroll_event(move |event, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox_id.should_handle_scroll(window) {
+                return event.delta;
             }
+            let mut left = event.delta.pixel_delta(px(20.), viewport_size);
+            let mut state = list_state.0.borrow_mut();
+            let before = state.scroll_top(&scroll_top);
+            state.scroll(&mut scroll_top, height, left.y, current_view, window, cx);
+            let moved = state.scroll_top(&scroll_top) - before;
+            if moved == px(0.) {
+                return event.delta;
+            }
+            left.y += moved;
+            ScrollDelta::Pixels(left)
         });
 
         window.with_content_mask(
@@ -1781,7 +1784,7 @@ impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Height {
 mod test {
 
     use accesskit::Role;
-    use gpui::{FocusHandle, ScrollDelta, ScrollEvent, StatefulInteractiveElement};
+    use gpui::{FocusHandle, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -2224,6 +2227,54 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 4);
         assert_eq!(offset.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn test_list_passes_the_unused_scroll_to_its_parent(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+
+        let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
+        let outer = ScrollHandle::new();
+
+        struct TestView {
+            state: ListState,
+            outer: ScrollHandle,
+        }
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        list(self.state.clone(), |_, _, _| {
+                            div().h(px(20.)).w_full().into_any()
+                        })
+                        .w_full()
+                        .h(px(50.)),
+                    )
+                    .child(div().w_full().h(px(200.)))
+            }
+        }
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| TestView {
+                state: state.clone(),
+                outer: outer.clone(),
+            })
+            .into_any_element()
+        });
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+            ..Default::default()
+        });
+
+        let offset = state.logical_scroll_top();
+        assert_eq!((offset.item_ix, offset.offset_in_item), (2, px(10.)));
+        assert_eq!(outer.offset().y, px(-30.));
     }
 
     #[gpui::test]

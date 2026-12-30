@@ -559,6 +559,20 @@ impl AnyMouseListener {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let left;
+        let event = match (
+            event.downcast_ref::<crate::ScrollEvent>(),
+            window.scroll_left,
+        ) {
+            (Some(scroll), Some(delta)) => {
+                left = crate::ScrollEvent {
+                    delta,
+                    ..scroll.clone()
+                };
+                &left as &dyn Any
+            }
+            _ => event,
+        };
         match self {
             Self::Window(listener) => listener(event, phase, window, cx),
             Self::Element(listener) => {
@@ -1435,6 +1449,9 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    /// What the scroll listeners run so far left of the scroll being dispatched, when one that
+    /// says so ran ([`Self::on_scroll_event`]).
+    scroll_left: Option<crate::ScrollDelta>,
     /// The touches a listener claimed (`claim_touch`), and whether the
     /// recognizer has let go of each yet.
     claimed_touches: Vec<(TouchId, bool)>,
@@ -2612,6 +2629,7 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            scroll_left: None,
             claimed_touches: Vec::new(),
             touch_prediction_enabled: true,
             long_press_timer: None,
@@ -6759,6 +6777,26 @@ impl Window {
             )));
     }
 
+    /// Register a scroll listener on the window for the next frame. The listener returns the part of
+    /// the delta that it did not use. Listeners of scroll events that run after it see only that
+    /// part, so a scroll container leaves to its ancestors what it could not scroll.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn on_scroll_event(
+        &mut self,
+        mut listener: impl FnMut(
+            &crate::ScrollEvent,
+            DispatchPhase,
+            &mut Window,
+            &mut App,
+        ) -> crate::ScrollDelta
+        + 'static,
+    ) {
+        self.on_mouse_event(move |event: &crate::ScrollEvent, phase, window, cx| {
+            window.scroll_left = Some(listener(event, phase, window, cx));
+        });
+    }
+
     pub(crate) fn on_element_mouse_event(
         &mut self,
         hitbox: &Hitbox,
@@ -7331,6 +7369,7 @@ impl Window {
         }
 
         let root = self.rendered_frame.records.root();
+        let scroll_left = self.scroll_left.take();
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
@@ -7340,6 +7379,7 @@ impl Window {
         if cx.is_propagating() {
             self.dispatch_mouse_listeners_bubble(root, event, cx);
         }
+        self.scroll_left = scroll_left;
 
         if event.is::<MouseUpEvent>() {
             cx.finish_mouse_drag(self);

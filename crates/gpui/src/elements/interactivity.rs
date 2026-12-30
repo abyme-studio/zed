@@ -3155,7 +3155,7 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            window.on_scroll_event(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
@@ -3222,8 +3222,24 @@ impl Interactivity {
                     }
                     if *scroll_offset != old_scroll_offset {
                         cx.notify(current_view);
+                        // What is left goes to the scroll containers around this one, taken off the
+                        // axis of the input that moved it.
+                        let moved = (*scroll_offset - old_scroll_offset).map(Pixels::from);
+                        let mut left = delta;
+                        if delta.x.is_zero() && overflow.y != Overflow::Scroll {
+                            left.y = redirected_delta.y - moved.x;
+                        } else {
+                            left.x -= moved.x;
+                        }
+                        if delta.y.is_zero() && overflow.x != Overflow::Scroll {
+                            left.x = redirected_delta.x - moved.y;
+                        } else {
+                            left.y -= moved.y;
+                        }
+                        return ScrollDelta::Pixels(left);
                     }
                 }
+                event.delta
             });
         }
     }
@@ -6585,7 +6601,7 @@ mod tests {
         }
 
         let (_, ref mut cx) = cx.add_window_view(|_, _| Nested);
-        for (delta, outer, inner) in [(-20., -20., -20.), (-10., -30., -20.), (10., -20., -10.)] {
+        for (delta, outer, inner) in [(-20., 0., -20.), (-10., -10., -20.), (10., -10., -10.)] {
             let content = scroll_content(
                 cx,
                 ScrollDelta::Pixels(point(px(0.), px(delta))),
@@ -6800,5 +6816,95 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct RenderWith(Box<dyn Fn(&mut Window, &mut App) -> AnyElement>);
+
+    impl Render for RenderWith {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            (self.0)(window, cx)
+        }
+    }
+
+    fn draw_view(
+        cx: &mut VisualTestContext,
+        render: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) {
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(100.), px(100.)),
+            move |_, cx| cx.new(|_| RenderWith(Box::new(render))).into_any_element(),
+        );
+    }
+
+    fn wheel(dy: f32) -> ScrollEvent {
+        ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        }
+    }
+
+    struct NestedScroll {
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+        outer_saw: Rc<Cell<usize>>,
+    }
+
+    impl NestedScroll {
+        fn new() -> Self {
+            Self {
+                outer: ScrollHandle::new(),
+                inner: ScrollHandle::new(),
+                outer_saw: Rc::new(Cell::new(0)),
+            }
+        }
+
+        fn draw(&self, cx: &mut VisualTestContext) {
+            let outer = self.outer.clone();
+            let inner = self.inner.clone();
+            let outer_saw = self.outer_saw.clone();
+            draw_view(cx, move |_, _| {
+                let outer_saw = outer_saw.clone();
+                div()
+                    .id("outer")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&outer)
+                    .on_scroll(move |_, _, _| outer_saw.set(outer_saw.get() + 1))
+                    .child(
+                        div()
+                            .id("inner")
+                            .w_full()
+                            .h(px(50.))
+                            .overflow_y_scroll()
+                            .track_scroll(&inner)
+                            .child(div().w_full().h(px(100.))),
+                    )
+                    .child(div().w_full().h(px(200.)))
+                    .into_any_element()
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn the_outer_scroll_container_gets_what_the_inner_one_did_not_use(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let nested = NestedScroll::new();
+        nested.draw(cx);
+
+        cx.simulate_event(wheel(-30.));
+        assert_eq!(nested.inner.offset().y, px(-30.));
+        assert_eq!(nested.outer.offset().y, px(0.));
+
+        cx.simulate_event(wheel(-30.));
+        assert_eq!(nested.inner.offset().y, px(-50.));
+        assert_eq!(nested.outer.offset().y, px(-10.));
+
+        cx.simulate_event(wheel(-30.));
+        assert_eq!(nested.inner.offset().y, px(-50.));
+        assert_eq!(nested.outer.offset().y, px(-40.));
+
+        assert_eq!(nested.outer_saw.get(), 3);
     }
 }
