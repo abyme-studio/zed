@@ -246,13 +246,26 @@ pub struct PenTilt {
     pub azimuth: f32,
 }
 
+/// One sample of a touch that the platform read between two deliveries.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchSample {
+    /// Where the touch was, in window coordinates.
+    pub position: Point<Pixels>,
+    /// Normalized force in `0.0..=1.0`, if the hardware reports it.
+    pub force: Option<f32>,
+    /// A pen's tilt, if the hardware reports it.
+    pub tilt: Option<PenTilt>,
+}
+
 /// A raw touch event from the platform.
 ///
-///
-/// Dispatch contract (core implementation pending): a touch is hit-tested
-/// once, at [`TouchPhase::Started`], occlusion-aware; all subsequent events
-/// for the same [`TouchId`] are delivered to the elements under the starting
-/// position, even after the touch moves outside them.
+/// The window gives every one to its mouse listeners
+/// ([`Window::on_mouse_event`](crate::Window::on_mouse_event) for
+/// `TouchEvent`), before its gesture recognizer reads it. A
+/// listener that wants a touch as it is (drawing, a slider under the finger)
+/// calls [`Window::claim_touch`](crate::Window::claim_touch): the recognizer
+/// lets go of it, and its later events reach the listeners alone, at their
+/// real place, with no slop, axis lock, tap or fling.
 #[derive(Clone, Debug, Default)]
 pub struct TouchEvent {
     /// Which touch this event belongs to.
@@ -288,8 +301,16 @@ pub struct TouchEvent {
     /// Set it on every event of a touch or on none: dispatch times and
     /// sample times do not mix.
     pub timestamp: Option<Instant>,
+    /// A pen's tilt, if the hardware reports it.
+    pub tilt: Option<PenTilt>,
+    /// The samples the platform read since the last delivery of this touch,
+    /// oldest first, this event's own last, as the DOM's
+    /// `getCoalescedEvents()`; empty where the platform reads none between
+    /// deliveries. The gesture recognizer reads only the event itself.
+    pub coalesced: Vec<TouchSample>,
 }
 
+impl MouseEvent for TouchEvent {}
 impl Sealed for TouchEvent {}
 impl InputEvent for TouchEvent {
     fn to_platform_input(self) -> PlatformInput {
@@ -1052,6 +1073,9 @@ impl PlatformInput {
                 event.position *= factor;
                 if let Some(position) = &mut event.predicted_position {
                     *position *= factor;
+                }
+                for sample in &mut event.coalesced {
+                    sample.position *= factor;
                 }
             }
             PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)

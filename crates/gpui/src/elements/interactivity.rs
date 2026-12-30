@@ -5199,6 +5199,8 @@ mod tests {
                         predicted_position: None,
                         force: None,
                         timestamp: None,
+                        tilt: None,
+                        coalesced: Vec::new(),
                     }
                     .to_platform_input(),
                     cx,
@@ -5225,6 +5227,8 @@ mod tests {
                         predicted_position: None,
                         force: None,
                         timestamp: None,
+                        tilt: None,
+                        coalesced: Vec::new(),
                     }
                     .to_platform_input(),
                     cx,
@@ -5247,6 +5251,8 @@ mod tests {
                         predicted_position: None,
                         force: None,
                         timestamp: None,
+                        tilt: None,
+                        coalesced: Vec::new(),
                     }
                     .to_platform_input(),
                     cx,
@@ -5631,6 +5637,8 @@ mod tests {
                     force: None,
                     predicted_position: None,
                     timestamp: None,
+                    tilt: None,
+                    coalesced: Vec::new(),
                 };
                 window.dispatch_event(started.clone().to_platform_input(), cx);
                 assert_eq!(*mouse_down_out_count.borrow(), 0);
@@ -5690,6 +5698,8 @@ mod tests {
                             predicted_position: None,
                             force: None,
                             timestamp: None,
+                            tilt: None,
+                            coalesced: Vec::new(),
                         }
                         .to_platform_input(),
                         cx,

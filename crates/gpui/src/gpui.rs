@@ -223,7 +223,7 @@ pub use interactive::{
     MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, NavigationDirection, PenTilt, PinchEvent, PlatformInput,
     PointerInfo, PointerKind, PressureStage, ScrollDelta, ScrollEvent, ScrollSource,
-    TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+    TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase, TouchSample,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,

@@ -2315,6 +2315,8 @@ mod tests {
         let sampled = |step: u64| start + Duration::from_millis(16 * step);
         let event = |phase, step: u64| TouchEvent {
             timestamp: Some(sampled(step)),
+            tilt: None,
+            coalesced: Vec::new(),
             ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
         };
         let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
@@ -2349,6 +2351,8 @@ mod tests {
         let sampled = |step: u64| start + Duration::from_millis(16 * step);
         let event = |phase, step: u64, timestamp| TouchEvent {
             timestamp: Some(timestamp),
+            tilt: None,
+            coalesced: Vec::new(),
             ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
         };
         let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
@@ -2617,6 +2621,8 @@ mod tests {
             predicted_position: None,
             force: None,
             timestamp: None,
+            tilt: None,
+            coalesced: Vec::new(),
         }
     }
 }

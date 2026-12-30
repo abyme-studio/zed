@@ -537,6 +537,8 @@ impl IosWindowState {
             predicted_position: None,
             force: touch_force(touch),
             timestamp: touch_sampled_at(touch),
+            tilt: None,
+            coalesced: Vec::new(),
         };
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
