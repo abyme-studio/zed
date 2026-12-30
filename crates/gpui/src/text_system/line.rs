@@ -1098,6 +1098,7 @@ mod tests {
                             glyph_ix: 2,
                         }]),
                         wrap_width: Some(px(16.)),
+                        ..Default::default()
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
@@ -1222,6 +1223,7 @@ mod tests {
                             glyph_ix: 3,
                         }]),
                         wrap_width: Some(px(32.)),
+                        ..Default::default()
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
@@ -1797,6 +1799,7 @@ mod tests {
                 unwrapped_layout: Arc::new(layout),
                 wrap_boundaries: wraps,
                 wrap_width: Some(width),
+                ..Default::default()
             }),
             text: "é".repeat(cells.len()).into(),
             decoration_runs: spans.into_iter().map(|span| span.style).collect(),

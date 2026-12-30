@@ -1644,6 +1644,7 @@ mod tests {
                     },
                 ],
                 wrap_width: Some(px(20.)),
+                ..Default::default()
             }),
             text: text.into(),
             decoration_runs: Vec::new(),
