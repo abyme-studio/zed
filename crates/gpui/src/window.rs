@@ -2330,7 +2330,12 @@ impl Window {
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
-                                draw_outcome = Some(window.present(cx));
+                                // Held by what was just drawn: shown once let go, as it is or drawn anew.
+                                if window.frames_held.get() {
+                                    window.needs_present.set(true);
+                                } else {
+                                    draw_outcome = Some(window.present(cx));
+                                }
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -3207,7 +3212,8 @@ impl Window {
     /// While frames are held, the window keeps showing its last one: what changes, and what
     /// [`Self::draw`] draws, is shown in the first frame after they are let go. For content that
     /// changes in several steps and has to be laid out between them. Only a frame the platform asks
-    /// for is held, and whoever holds them lets them go.
+    /// for is held, and whoever holds them lets them go. Held while a frame is being drawn, that one is
+    /// not shown either.
     pub fn hold_frames(&self, held: bool) {
         self.frames_held.set(held);
     }
@@ -9878,6 +9884,52 @@ mod tests {
             .expect("let the frames go");
         request_frame();
         assert_eq!(platform_window.draw_count(), shown + 1);
+    }
+
+    /// Holds its window's frames in the paint of each of its first `left` draws.
+    struct HoldsItself {
+        left: usize,
+    }
+
+    impl Render for HoldsItself {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let holds = self.left > 0;
+            self.left = self.left.saturating_sub(1);
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if holds {
+                        window.hold_frames(true);
+                    }
+                },
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_frame_held_while_it_was_drawn_is_shown_once_let_go(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| HoldsItself { left: 1 });
+        cx.update_window(window.into(), |_, window, _| window.hold_frames(false))
+            .expect("the first draw's hold is none of the test's");
+        window
+            .update(cx, |view, window, _| {
+                view.left = 1;
+                window.refresh();
+            })
+            .expect("have the next draw hold");
+        let platform_window = cx.test_window(window.into());
+        let request_frame = || platform_window.simulate_frame_request(Default::default());
+        let shown = platform_window.draw_count();
+        request_frame();
+        request_frame();
+        assert_eq!(platform_window.draw_count(), shown, "the frame was shown");
+
+        cx.update_window(window.into(), |_, window, _| window.hold_frames(false))
+            .expect("let the frame go");
+        request_frame();
+        assert_eq!(platform_window.draw_count(), shown + 1, "it was lost");
+        request_frame();
+        assert_eq!(platform_window.draw_count(), shown + 1, "it was shown twice");
     }
 
     /// A renderer whose first frames fail, and how often it was asked for one.
