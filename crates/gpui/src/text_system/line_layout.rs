@@ -1523,6 +1523,12 @@ impl LineLayoutCache {
             let text = SharedString::from(text);
             let mut layout = adjustments.shape(&*self.platform_text_system, &text, font_size, runs);
             adjustments.apply_letter_spacing(&mut layout);
+            adjustments.apply_tab_size(&mut layout, &text, |font_id| {
+                let runs = [FontRun { len: 1, font_id }];
+                self.platform_text_system
+                    .layout_line(" ", font_size, &runs)
+                    .width
+            });
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -1726,6 +1732,55 @@ impl LineAdjustments {
             line.descent = line.descent.max(part.descent);
         }
         line
+    }
+
+    /// Moves the text after a tab on to the next tab stop, a multiple of `tab_size` spaces of the
+    /// tab's font from the line's start. As in CSS, a stop nearer than half a space is passed for the one
+    /// after it. A shaper that gives a tab no glyph leaves it as shaped.
+    fn apply_tab_size(
+        &self,
+        layout: &mut LineLayout,
+        text: &str,
+        space_width: impl Fn(FontId) -> Pixels,
+    ) {
+        let Some(tab_size) = self.wrap_options.tab_size else {
+            return;
+        };
+        if !text.contains('\t') {
+            return;
+        }
+        let LineLayout { runs, width, .. } = layout;
+        let mut offset = Pixels::ZERO;
+        // The stop the last tab moves the text to, until the glyph after it is met.
+        let mut stop = None;
+        let mut previous = None;
+        for run in runs {
+            let font_id = run.font_id;
+            for (index, position) in run.glyphs.indexed_positions_mut() {
+                if previous.replace(index) != Some(index) {
+                    if let Some(stop) = stop.take() {
+                        offset = stop - position.x;
+                    }
+                    if text.as_bytes()[index] == b'\t' {
+                        let x = position.x + offset;
+                        let space = space_width(font_id);
+                        let step = space * tab_size as f32;
+                        stop = Some(if step > Pixels::ZERO {
+                            let next = step * ((x / step).floor() + 1.);
+                            if next - x < space / 2. {
+                                next + step
+                            } else {
+                                next
+                            }
+                        } else {
+                            x
+                        });
+                    }
+                }
+                position.x += offset;
+            }
+        }
+        *width = stop.unwrap_or(*width + offset);
     }
 
     // Letter spacing adds its space after each character, as CSS `letter-spacing` does,
@@ -3019,6 +3074,51 @@ mod tests {
         assert_eq!(starts(WordBreak::Normal), [3, 8]);
         assert_eq!(starts(WordBreak::BreakAll), [5]);
         assert_eq!(starts(WordBreak::Normal), [3, 8]);
+    }
+
+    #[test]
+    fn a_tab_advances_to_the_next_stop() {
+        // A letter, a tab shaped 10 wide and a letter: stops every four spaces of 10.
+        for (tab_x, tab_size, letter_x) in [(10., 4, 40.), (37., 4, 80.), (10., 0, 10.)] {
+            let mut layout = make_layout(vec![
+                glyph_at(0., 0),
+                glyph_at(tab_x, 1),
+                glyph_at(tab_x + 10., 2),
+            ]);
+            layout.width = px(tab_x + 20.);
+            let adjustments = LineAdjustments::new(WrapOptions {
+                tab_size: Some(tab_size),
+                ..Default::default()
+            });
+            adjustments.apply_tab_size(&mut layout, "a\tb", |_| px(10.));
+            assert_eq!(glyph_x_positions(&layout), [0., tab_x, letter_x]);
+            assert_eq!(layout.width, px(letter_x + 10.));
+        }
+    }
+
+    #[test]
+    fn tab_size_reaches_the_shaped_text_and_keys_the_cache() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: 3,
+            font: font(".ZedMono"),
+            ..Default::default()
+        }];
+        let letter_x = |tab_size| {
+            let options = WrapOptions {
+                tab_size,
+                ..Default::default()
+            };
+            let lines = text_system
+                .shape_text_with_options("a\tb".into(), px(10.), &runs, None, None, options)
+                .unwrap();
+            lines[0].unwrapped_layout.x_for_index(2)
+        };
+        let em = letter_x(None) / 2.;
+        assert_eq!(letter_x(Some(4)), em * 4.);
+        assert_eq!(letter_x(Some(8)), em * 8.);
+        assert_eq!(letter_x(None), em * 2.);
     }
 
     #[test]

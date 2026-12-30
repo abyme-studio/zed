@@ -21,6 +21,8 @@ pub struct WrapOptions {
     pub word_break: WordBreak,
     /// How a paragraph chooses among the breaks it may have.
     pub text_wrap_style: TextWrapStyle,
+    /// A tab's advance in spaces, where it is not the platform's.
+    pub tab_size: Option<u32>,
 }
 
 /// Controls how soft-wrapped continuation lines are indented.

@@ -487,6 +487,10 @@ pub struct TextStyle {
     /// How a wrapped paragraph chooses its breaks
     pub text_wrap_style: TextWrapStyle,
 
+    /// A tab's advance, as CSS `tab-size`: a tab moves the text on to the next multiple of this
+    /// many spaces' width from the line's start. `None` leaves tabs as the platform shapes them
+    pub tab_size: Option<u32>,
+
     /// The text should be truncated if it overflows the width of the element
     pub text_overflow: Option<TextOverflow>,
 
@@ -516,6 +520,7 @@ impl Default for TextStyle {
             white_space: WhiteSpace::Normal,
             word_break: WordBreak::Normal,
             text_wrap_style: TextWrapStyle::Auto,
+            tab_size: None,
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
@@ -529,6 +534,7 @@ impl TextStyle {
         WrapOptions {
             word_break: self.word_break,
             text_wrap_style: self.text_wrap_style,
+            tab_size: self.tab_size,
         }
     }
 
