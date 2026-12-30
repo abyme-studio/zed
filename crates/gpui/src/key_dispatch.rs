@@ -760,6 +760,19 @@ impl DispatchTree {
             })
     }
 
+    /// The views around the element with `focus`, from its own outwards; `None` when this tree has
+    /// no such element.
+    pub(crate) fn view_path_of_focus_reversed(
+        &self,
+        focus: FocusId,
+    ) -> Option<impl Iterator<Item = EntityId> + '_> {
+        let node = self.node(self.focusable_node_id(focus)?);
+        Some(
+            std::iter::successors(Some(node), |node| Some(self.node(node.parent?)))
+                .filter_map(|node| node.view_id),
+        )
+    }
+
     pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
         &self.nodes[node_id.0]
     }

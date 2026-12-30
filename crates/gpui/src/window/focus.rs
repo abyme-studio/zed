@@ -1,5 +1,5 @@
 use crate::{
-    Action, App, Entity, FocusHandle, FocusId, Subscription, WeakFocusHandle, Window,
+    Action, App, Entity, EntityId, FocusHandle, FocusId, Subscription, WeakFocusHandle, Window,
     window::AnyObserver,
 };
 use smallvec::SmallVec;
@@ -190,12 +190,12 @@ impl Window {
         }
 
         self.end_composition_before_focusing_native_view(handle.id, cx);
-        self.focus = Some(handle.id);
+        let previous = self.focus.replace(handle.id);
         self.sync_native_view_focus();
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.redraw_for_focus(previous);
     }
 
     /// Remove focus from all elements within this context's window.
@@ -209,9 +209,32 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation.advance();
         }
-        self.focus = None;
+        let previous = self.focus.take();
         self.sync_native_view_focus();
-        self.refresh();
+        self.redraw_for_focus(previous);
+    }
+
+    /// Draws what a move of the focus from `previous` changes: the whole window, or, where
+    /// [`Self::set_redraws_views_alone`] is on, the views around the element that lost the focus and
+    /// the one that has it. An element the last frame did not draw is in no view known here, so then
+    /// it is the whole window too.
+    pub(super) fn redraw_for_focus(&mut self, previous: Option<FocusId>) {
+        if !self.redraws_views_alone {
+            return self.refresh();
+        }
+        if !self.invalidator.not_drawing() {
+            return;
+        }
+        let tree = &self.rendered_frame.dispatch_tree;
+        let mut views: SmallVec<[EntityId; 16]> = SmallVec::new();
+        for focus in [previous, self.focus].into_iter().flatten() {
+            let Some(path) = tree.view_path_of_focus_reversed(focus) else {
+                return self.refresh();
+            };
+            views.extend(path);
+        }
+        self.dirty_views.extend(views);
+        self.draw_dirty_views();
     }
 
     /// Blur the window and don't allow anything in it to be focused again.

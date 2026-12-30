@@ -2741,6 +2741,11 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
+            let current_view = window.current_view();
+            // What is drawn otherwise while the element is pressed.
+            let shows_press = self.active_style.is_some() || self.group_active_style.is_some();
+            // What waits for the release: a tooltip, and the hover listener.
+            let shows_click = self.tooltip_builder.is_some() || self.hover_listener.is_some();
             if !click_listeners.is_empty()
                 || !aux_click_listeners.is_empty()
                 || drag_listener.is_some()
@@ -2760,7 +2765,7 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                            window.redraw_for_press(current_view, shows_click);
                         }
                     }
                 });
@@ -2903,7 +2908,7 @@ impl Interactivity {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
+                                window.redraw_for_press(current_view, shows_click);
                             } else if pending_mouse_down.is_some() {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
@@ -2911,7 +2916,7 @@ impl Interactivity {
                                 // immediately after being clicked.
                                 // See https://github.com/zed-industries/zed/issues/24600 for more details
                                 pending_mouse_down.take();
-                                window.refresh();
+                                window.redraw_for_press(current_view, shows_click);
                             }
                         }
                         // Fire click handlers during the bubble phase.
@@ -3059,7 +3064,7 @@ impl Interactivity {
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
+                        window.redraw_for_press(current_view, shows_press);
                     }
                 });
             }
@@ -3081,7 +3086,7 @@ impl Interactivity {
                                 group: group_hovered,
                                 element: element_hovered,
                             };
-                            window.refresh();
+                            window.redraw_for_press(current_view, shows_press);
                         }
                     }
                 });

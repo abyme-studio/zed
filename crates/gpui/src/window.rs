@@ -5,6 +5,8 @@ mod frame_records;
 mod image_atlas;
 mod native_view;
 mod prompts;
+#[cfg(test)]
+mod redraw_tests;
 mod replay;
 mod style;
 mod tab_stop;
@@ -1452,6 +1454,7 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     keyboard_hides_hover: bool,
+    redraws_views_alone: bool,
     touch_gestures: TouchGestureRecognizer,
     /// What the scroll listeners run so far left of the scroll being dispatched, when one that
     /// says so ran ([`Self::on_scroll_event`]).
@@ -2686,6 +2689,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: true,
+            redraws_views_alone: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -2773,6 +2777,28 @@ impl Window {
             self.rendered_frame
                 .dispatch_tree
                 .view_path_reversed(view_id),
+        );
+    }
+
+    /// Draws what a change to the state of an element in `view` changes, as it is pressed and let
+    /// go: the whole window, or, where [`Self::set_redraws_views_alone`] is on, that view and those
+    /// around it, and then only when the element `shows` its state.
+    pub(crate) fn redraw_for_press(&mut self, view: EntityId, shows: bool) {
+        if !self.redraws_views_alone {
+            return self.refresh();
+        }
+        if shows && self.invalidator.not_drawing() {
+            self.mark_view_dirty(view);
+            self.draw_dirty_views();
+        }
+    }
+
+    /// Asks for a frame that draws the views in `dirty_views`.
+    fn draw_dirty_views(&mut self) {
+        self.invalidator.set_dirty(
+            true,
+            #[cfg(feature = "profiler")]
+            || self.window_profiler.now(),
         );
     }
 
@@ -4123,6 +4149,17 @@ impl Window {
         self.keyboard_hides_hover = hides;
     }
 
+    /// Sets whether a move of the focus, and a press on an element, draw again only the cached views
+    /// they change. By default they draw every view of the window again, which costs an app of many
+    /// small views a whole window at each press.
+    ///
+    /// An app that turns it on notifies each view that asks for the focus outside the views around
+    /// the focused element: one beside them, or one inside the focused element
+    /// ([`FocusHandle::within_focused`], `in_focus`).
+    pub fn set_redraws_views_alone(&mut self, alone: bool) {
+        self.redraws_views_alone = alone;
+    }
+
     /// Whether nothing is hovered because the keyboard was the last input.
     pub(crate) fn hover_is_hidden(&self) -> bool {
         self.keyboard_hides_hover && self.last_input_was_keyboard()
@@ -4307,7 +4344,7 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
-            self.refresh();
+            self.redraw_for_focus(focus_before_listeners);
         }
         self.needs_present.set(true);
         // A new scene is tried at once, however the last one failed.
