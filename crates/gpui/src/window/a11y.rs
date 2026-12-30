@@ -261,6 +261,17 @@ impl A11y {
         true
     }
 
+    /// Puts node `id`, if it is the one being built, at `bounds`: its own transformation moves it,
+    /// which its element asks for only once it is prepainted.
+    pub(crate) fn place_current(&mut self, id: NodeId, bounds: Bounds<Pixels>, scale: f32) {
+        if self.nodes.ids_stack.last() == Some(&id)
+            && let Some(node) = self.nodes.current_node_mut()
+        {
+            node.set_bounds(crate::element::a11y_device_rect(bounds, scale));
+            self.node_bounds.insert(id, bounds);
+        }
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         let previous = self.focus_ids.insert(node_id, focus_id);
         if self.transaction_depth > 0 {

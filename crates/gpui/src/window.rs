@@ -14259,4 +14259,66 @@ mod transformation_tests {
         }
         assert_eq!(renders.get(), 1);
     }
+
+    /// An assistive technology is told where a moved element is drawn, not where it was laid out,
+    /// and its press lands there.
+    #[gpui::test]
+    fn an_accessibility_node_is_where_its_element_is_drawn(cx: &mut TestAppContext) {
+        struct Sheet(Rc<Cell<usize>>);
+        impl Render for Sheet {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let pressed = self.0.clone();
+                let button = div()
+                    .id("button")
+                    .role(accesskit::Role::Button)
+                    .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                        pressed.set(pressed.get() + 1)
+                    })
+                    .size(px(20.));
+                div().size_full().child(
+                    div()
+                        .id("sheet")
+                        .role(accesskit::Role::Dialog)
+                        .size(px(100.))
+                        .transform(Transformation::translate(point(px(30.), px(40.))))
+                        .child(button),
+                )
+            }
+        }
+        let pressed = Rc::new(Cell::new(0));
+        let (_, mut cx) = cx.add_window_view(|_, _| Sheet(pressed.clone()));
+        cx.simulate_accessibility_activation();
+        let button = cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scale = f64::from(window.scale_factor());
+            let nodes = window
+                .last_a11y_tree_update()
+                .expect("a tree")
+                .nodes
+                .clone();
+            let place = |role| {
+                let (id, node) = nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == role)
+                    .expect("a node");
+                let bounds = node.bounds().expect("the node's bounds");
+                (
+                    *id,
+                    [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(|edge| edge / scale),
+                )
+            };
+            assert_eq!(place(accesskit::Role::Dialog).1, [30., 40., 130., 140.]);
+            let (button, bounds) = place(accesskit::Role::Button);
+            assert_eq!(bounds, [30., 40., 50., 60.]);
+            button
+        });
+        cx.simulate_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: button,
+            data: None,
+        });
+        assert_eq!(pressed.get(), 1);
+    }
 }

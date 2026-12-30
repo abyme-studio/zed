@@ -676,6 +676,13 @@ impl VisualTestContext {
         self.run_until_parked();
     }
 
+    /// Simulates what assistive technology asks of a node, such as a screen reader's press.
+    #[track_caller]
+    pub fn simulate_accessibility_action(&mut self, request: accesskit::ActionRequest) {
+        self.update(|window, cx| window.handle_a11y_action(request, cx));
+        self.run_until_parked();
+    }
+
     /// Deliver pending window work before painting the element so it remains
     /// the hit-test target for the next simulated event.
     #[track_caller]

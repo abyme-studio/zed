@@ -465,9 +465,10 @@ impl<E: Element> Drawable<E> {
                             let node_id = global_id.accesskit_node_id();
                             let mut node = accesskit::Node::new(role);
                             let scale = window.scale_factor();
-                            node.set_bounds(a11y_device_rect(bounds, scale));
+                            let drawn_bounds = window.drawn_bounds(bounds);
+                            node.set_bounds(a11y_device_rect(drawn_bounds, scale));
                             self.element.write_a11y_info(&mut node);
-                            pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
+                            pushed_a11y_node = window.a11y.push_node(node_id, node, drawn_bounds);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -952,7 +953,7 @@ fn prepare_inspector_id(
 /// Converts logical bounds to device-pixel accessibility edges, rounding each edge.
 /// Some accessibility bridges truncate node bounds to whole pixels, so an edge a hair
 /// under a device pixel would otherwise land one pixel short.
-fn a11y_device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
+pub(crate) fn a11y_device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
     let edge = |value: f32| crate::util::round_to_device_pixel(value, scale) as f64;
     accesskit::Rect {
         x0: edge(bounds.origin.x.0),

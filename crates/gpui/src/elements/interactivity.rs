@@ -2184,6 +2184,18 @@ impl Interactivity {
                         window.with_content_mask(
                             style.overflow_mask(bounds, window.rem_size()),
                             |window| {
+                                if style.transformation.is_some()
+                                    && window.a11y.is_active()
+                                    && let Some(global_id) = global_id
+                                {
+                                    let (bounds, scale) =
+                                        (window.drawn_bounds(bounds), window.scale_factor());
+                                    window.a11y.place_current(
+                                        global_id.accesskit_node_id(),
+                                        bounds,
+                                        scale,
+                                    );
+                                }
                                 let hitbox = if self.should_insert_hitbox(&style, window, cx) {
                                     Some(window.insert_hitbox(bounds, self.hitbox_behavior))
                                 } else {
