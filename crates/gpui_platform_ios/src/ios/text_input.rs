@@ -246,6 +246,10 @@ define_class!(
         fn return_key_type(&self) -> UIReturnKeyType {
             return_key_type(self.ivars().configuration.borrow().input_action)
         }
+        #[unsafe(method_id(textContentType))]
+        fn text_content_type(&self) -> Option<Retained<UITextContentType>> {
+            content_type(&self.ivars().configuration.borrow().autocomplete).map(|content| content.retain())
+        }
     }
 
     unsafe impl UITextInput for TextInputView {
@@ -704,6 +708,48 @@ fn checked_offset(position: usize, offset: isize, document_length: usize) -> Opt
     (position <= document_length).then_some(position)
 }
 
+/// UIKit's content type for an HTML `autocomplete` value. Its last token is the field's kind
+/// (`shipping street-address`, `section-a email`), and a trailing `webauthn` only asks for passkeys
+/// beside it. Only the types iOS 15 has: a newer one would not link there.
+fn content_type(autocomplete: &str) -> Option<&'static UITextContentType> {
+    let mut tokens = autocomplete.split_ascii_whitespace().rev();
+    let mut token = tokens.next()?;
+    if token.eq_ignore_ascii_case("webauthn") {
+        token = tokens.next()?;
+    }
+    let token = token.to_ascii_lowercase();
+    // SAFETY: these are immutable string constants UIKit exports.
+    unsafe {
+        Some(match token.as_str() {
+            "name" => UITextContentTypeName,
+            "honorific-prefix" => UITextContentTypeNamePrefix,
+            "given-name" => UITextContentTypeGivenName,
+            "additional-name" => UITextContentTypeMiddleName,
+            "family-name" => UITextContentTypeFamilyName,
+            "honorific-suffix" => UITextContentTypeNameSuffix,
+            "nickname" => UITextContentTypeNickname,
+            "organization-title" => UITextContentTypeJobTitle,
+            "organization" => UITextContentTypeOrganizationName,
+            "street-address" => UITextContentTypeFullStreetAddress,
+            "address-line1" => UITextContentTypeStreetAddressLine1,
+            "address-line2" => UITextContentTypeStreetAddressLine2,
+            "address-level2" => UITextContentTypeAddressCity,
+            "address-level1" => UITextContentTypeAddressState,
+            "country-name" => UITextContentTypeCountryName,
+            "postal-code" => UITextContentTypePostalCode,
+            "tel" => UITextContentTypeTelephoneNumber,
+            "email" => UITextContentTypeEmailAddress,
+            "url" => UITextContentTypeURL,
+            "cc-number" => UITextContentTypeCreditCardNumber,
+            "username" => UITextContentTypeUsername,
+            "current-password" => UITextContentTypePassword,
+            "new-password" => UITextContentTypeNewPassword,
+            "one-time-code" => UITextContentTypeOneTimeCode,
+            _ => return None,
+        })
+    }
+}
+
 /// The keyboard for a field's mode. iOS has no field without one, so [`TextInputMode::None`] shows
 /// the ordinary one.
 fn keyboard_type(mode: TextInputMode) -> UIKeyboardType {
@@ -759,6 +805,30 @@ fn return_key_type(action: TextInputAction) -> UIReturnKeyType {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn autofill_is_told_what_a_field_is() {
+        // SAFETY: these are immutable string constants UIKit exports.
+        let (address, username, password, code) = unsafe {
+            (
+                UITextContentTypeFullStreetAddress,
+                UITextContentTypeUsername,
+                UITextContentTypePassword,
+                UITextContentTypeOneTimeCode,
+            )
+        };
+        for (autocomplete, expected) in [
+            ("one-time-code", Some(code)),
+            ("shipping street-address", Some(address)),
+            ("username webauthn", Some(username)),
+            ("CURRENT-PASSWORD", Some(password)),
+            ("off", None),
+            ("", None),
+            ("webauthn", None),
+        ] {
+            assert_eq!(content_type(autocomplete), expected, "{autocomplete:?}");
+        }
+    }
 
     #[test]
     fn each_setting_has_its_trait() {
