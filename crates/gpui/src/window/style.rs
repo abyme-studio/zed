@@ -1,6 +1,9 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
-use crate::{App, Bounds, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad};
+use crate::{
+    App, Bounds, Corners, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, point,
+    px, quad,
+};
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in
@@ -67,7 +70,25 @@ impl Style {
             ));
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        // An inset shadow falls inside the border, as CSS's does: from the border's outer edge a
+        // shadow as thin as the border would lie under it, unseen.
+        if self.box_shadow.iter().any(|shadow| shadow.inset) {
+            let border = self.border_widths.to_pixels(rem_size);
+            let radius = |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(px(0.));
+            window.paint_inset_shadows(
+                Bounds::from_corners(
+                    bounds.origin + point(border.left, border.top),
+                    bounds.bottom_right() - point(border.right, border.bottom),
+                ),
+                Corners {
+                    top_left: radius(corner_radii.top_left, border.top, border.left),
+                    top_right: radius(corner_radii.top_right, border.top, border.right),
+                    bottom_right: radius(corner_radii.bottom_right, border.bottom, border.right),
+                    bottom_left: radius(corner_radii.bottom_left, border.bottom, border.left),
+                },
+                &self.box_shadow,
+            );
+        }
 
         continuation(window, cx);
 
