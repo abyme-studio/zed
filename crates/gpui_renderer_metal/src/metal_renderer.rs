@@ -36,7 +36,20 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, rc::Rc, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr,
+    rc::Rc,
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -48,6 +61,56 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
+
+/// The presented frames the GPU has yet to finish, counted on the main thread
+/// and finished on Metal's.
+#[derive(Default)]
+struct GpuQueue {
+    frames: AtomicUsize,
+    late: AtomicBool,
+    /// Late frames reported since the last one that came in time.
+    reported: AtomicUsize,
+}
+
+impl GpuQueue {
+    /// How long a frame may take before it counts as late.
+    ///
+    /// `nextDrawable` waits a second for a free drawable. When the GPU is held
+    /// up for longer (seen for up to two seconds in a virtual machine after a
+    /// minute without a frame), the last frame presented may never be shown.
+    const LATE: Duration = Duration::from_millis(500);
+
+    /// How many late frames in a row are reported. A frame presented again may
+    /// be late itself, and a GPU that stays this slow would keep an idle window
+    /// presenting without end.
+    const MOST_REPORTED: usize = 3;
+
+    fn committed(&self) {
+        self.frames.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn finished(&self, took: Duration) {
+        if took < Self::LATE {
+            self.reported.store(0, Ordering::Release);
+        } else if self.reported.load(Ordering::Acquire) < Self::MOST_REPORTED {
+            self.late.store(true, Ordering::Release);
+        }
+        self.frames.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn is_pending(&self) -> bool {
+        self.frames.load(Ordering::Acquire) > 0 || self.late.load(Ordering::Acquire)
+    }
+
+    fn take_late(&self) -> bool {
+        let late =
+            self.frames.load(Ordering::Acquire) == 0 && self.late.swap(false, Ordering::AcqRel);
+        if late {
+            self.reported.fetch_add(1, Ordering::AcqRel);
+        }
+        late
+    }
+}
 
 pub fn new_renderer(
     context: self::Context,
@@ -122,6 +185,7 @@ pub struct MetalRenderer {
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
+    gpu_queue: Arc<GpuQueue>,
     presents_with_transaction: bool,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
@@ -385,6 +449,7 @@ impl MetalRenderer {
             presents_with_transaction: false,
             is_apple_gpu,
             is_unified_memory,
+            gpu_queue: Arc::default(),
             opaque,
             shows_native_views: false,
             command_queue,
@@ -418,6 +483,19 @@ impl MetalRenderer {
             .as_ref()
             .map(|layer| Retained::as_ptr(layer).cast_mut())
             .unwrap_or(ptr::null_mut())
+    }
+
+    /// Whether the GPU still works on a presented frame, or finished one late
+    /// that [`Self::take_late_frame`] has yet to report.
+    pub fn has_pending_frames(&self) -> bool {
+        self.gpu_queue.is_pending()
+    }
+
+    /// Whether a presented frame came late and the GPU has now caught up. The
+    /// last frame may never have been shown then, so present it again.
+    /// Reported once.
+    pub fn take_late_frame(&self) -> bool {
+        self.gpu_queue.take_late()
     }
 
     pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
@@ -538,6 +616,20 @@ impl MetalRenderer {
                 return;
             }
         };
+
+        self.gpu_queue.committed();
+        let queue = self.gpu_queue.clone();
+        let committed_at = Instant::now();
+        let finished = RcBlock::new(
+            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                queue.finished(committed_at.elapsed());
+            },
+        );
+        // SAFETY: Metal copies the live block and invokes it once after this frame completes,
+        // on a thread of its own. The block captures only atomics and an instant.
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&finished));
+        }
 
         if self.presents_with_transaction {
             command_buffer.commit();
@@ -1913,6 +2005,56 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
     };
+
+    #[test]
+    fn a_late_frame_is_reported_once_and_only_when_the_gpu_has_caught_up() {
+        let queue = GpuQueue::default();
+        assert!(!queue.is_pending());
+
+        queue.committed();
+        assert!(queue.is_pending());
+        queue.finished(Duration::from_millis(16));
+        assert!(!queue.is_pending());
+        assert!(!queue.take_late(), "a frame in time is not presented again");
+
+        queue.committed();
+        queue.committed();
+        queue.finished(Duration::from_secs(2));
+        assert!(!queue.take_late(), "the GPU still works on the last frame");
+        queue.finished(Duration::from_millis(16));
+        assert!(queue.is_pending(), "the window still has to hear of it");
+        assert!(queue.take_late());
+        assert!(!queue.take_late());
+        assert!(!queue.is_pending());
+    }
+
+    #[test]
+    fn a_gpu_that_stays_late_is_reported_a_few_times_and_no_more() {
+        let queue = GpuQueue::default();
+        // Each report presents again, which is late too.
+        let reports_until_quiet = || {
+            for reports in 0..100 {
+                queue.committed();
+                queue.finished(Duration::from_secs(1));
+                if !queue.take_late() {
+                    assert!(!queue.is_pending(), "nothing may keep the link awake");
+                    return reports;
+                }
+            }
+            panic!("it is reported without end");
+        };
+        assert_eq!(reports_until_quiet(), GpuQueue::MOST_REPORTED);
+        assert_eq!(reports_until_quiet(), 0);
+
+        queue.committed();
+        queue.finished(Duration::from_millis(16));
+        assert!(!queue.is_pending());
+        assert_eq!(
+            reports_until_quiet(),
+            GpuQueue::MOST_REPORTED,
+            "a frame in time gives the tries back"
+        );
+    }
 
     #[cfg(feature = "bench-support")]
     #[test]

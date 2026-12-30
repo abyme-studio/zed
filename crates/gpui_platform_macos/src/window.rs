@@ -4164,11 +4164,13 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let require_presentation = lock.renderer.take_late_frame();
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        require_presentation,
         ..Default::default()
     });
     let mut lock = window_state.lock();
@@ -4183,6 +4185,10 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         );
     } else {
         lock.drawable.discard();
+    }
+    // A paused link would not tick to present a late frame again.
+    if lock.renderer.has_pending_frames() {
+        frames.wake();
     }
     drop(lock);
     frames.end_frame();
