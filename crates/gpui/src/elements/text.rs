@@ -829,6 +829,24 @@ impl TextMeasure {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
+                && let Some(unclipped) = window
+                    .text_system()
+                    .shape_text_with_inline_objects(
+                        text.clone(),
+                        font_size,
+                        &runs,
+                        Some(wrap_width),
+                        None,
+                        text_style.wrap_options(),
+                        &inline_objects,
+                    )
+                    .log_err()
+                && unclipped.iter().map(|line| line.row_count()).sum::<usize>() <= max_lines
+            {
+                // As below: the cut adds up characters' advances, which may be more than they take shaped.
+                (text.clone(), Cow::Borrowed(runs.as_slice()))
+            } else if let Some(max_lines) = text_style.line_clamp
+                && let Some(wrap_width) = wrap_width
             {
                 line_wrapper.truncate_wrapped_line(
                     text.clone(),
@@ -1589,6 +1607,28 @@ mod tests {
     use crate::{
         InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
     };
+
+    #[crate::test]
+    fn wrapped_text_is_cut_only_where_its_shaped_rows_do_not_fit(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let mut shown = |letter_spacing| {
+            let text = StyledText::new("aaaa bbbb cccc dddd eeee");
+            let layout = text.layout().clone();
+            window.draw(Point::default(), size(px(90.), px(600.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(16.))
+                    .letter_spacing(letter_spacing)
+                    .text_ellipsis()
+                    .line_clamp(2)
+                    .child(text)
+            });
+            layout.text()
+        };
+        assert!(shown(px(0.)).ends_with('…'));
+        // Closer letters fit, though their own widths add up to more.
+        assert_eq!(shown(px(-4.)), "aaaa bbbb cccc dddd eeee");
+    }
 
     #[crate::test]
     fn text_is_as_narrow_as_its_longest_word(cx: &mut TestAppContext) {
