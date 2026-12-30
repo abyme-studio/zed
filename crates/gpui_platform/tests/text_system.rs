@@ -616,6 +616,78 @@ fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
     Ok(())
 }
 
+/// Rows are cut in the text's order and each is set out by itself (UAX #9, L1 and L2), so the first words
+/// stand on the first row, though a line of them all ends with them.
+#[test]
+fn right_to_left_text_wraps_in_its_own_order() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let shape = |text: &str, width| {
+        let run = TextRun {
+            len: text.len(),
+            font: Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+                ..font("IBM Plex Sans")
+            },
+            ..Default::default()
+        };
+        let lines = system.shape_text(text.to_string().into(), px(16.), &[run], Some(width), None);
+        lines.map(|mut lines| lines.remove(0))
+    };
+    let arabic = "هذا نص عربي طويل يكفي ليملأ أكثر من سطر واحد في هذا العمود الضيق";
+    let mixed = "هذا نص عربي with some English words و 1234 رقم ثم كلمات أخرى بعد ذلك";
+    let english = "An English line that quotes عبارة عربية طويلة نوعا ما here, then goes on";
+    let long_word = "الاستقلالية";
+    for (text, width) in [
+        (arabic, 140.),
+        (arabic, 220.),
+        (mixed, 140.),
+        (mixed, 330.),
+        (english, 140.),
+        (english, 330.),
+        (long_word, 30.),
+    ] {
+        let width = px(width);
+        let line = shape(text, width)?;
+        assert!(line.row_count() > 1, "{text}");
+        let mut row_start = 0;
+        for (ix, row) in line.rows().enumerate() {
+            assert!(
+                row.width() <= width + px(0.5),
+                "{text} at {width}, row {ix}"
+            );
+            // Each row holds what follows the one before it, and ends between words.
+            let mut own = row
+                .runs()
+                .flat_map(|(_, glyphs)| glyphs)
+                .map(|glyph| glyph.index)
+                .collect::<Vec<_>>();
+            own.sort_unstable();
+            assert_eq!(own[0], row_start, "{text} at {width}, row {ix}");
+            let last = own[own.len() - 1];
+            row_start = last + text[last..].chars().next().unwrap().len_utf8();
+            if ix + 1 < line.row_count() && text != long_word {
+                assert!(
+                    text[..row_start].ends_with(' '),
+                    "{text} at {width}, row {ix}"
+                );
+            }
+        }
+        assert_eq!(row_start, text.len(), "{text} at {width}");
+    }
+    // The space the first row ends with hangs at its left edge, and the next row begins at its right.
+    let line = shape(arabic, px(140.))?;
+    let second = line.rows().nth(1).unwrap();
+    let glyphs = second.runs().flat_map(|(_, glyphs)| glyphs);
+    let start = glyphs.map(|glyph| glyph.index).min().unwrap();
+    let at = |index| line.position_for_index(index, px(20.)).unwrap();
+    let hanging = at(start - 1);
+    assert!(hanging.x.abs() < px(0.01) && hanging.y == px(0.));
+    assert!(at(start).y == px(20.) && at(start).x > second.width() / 2.);
+    Ok(())
+}
+
 /// A paragraph's base direction is that of its first strong character (UAX #9, rules P2 and P3).
 /// In a right-to-left paragraph the first word is drawn rightmost, so left-to-right words that
 /// follow it end up on its left, still reading left to right. Each case lists characters in the

@@ -9,6 +9,7 @@ use std::{
     borrow::{Borrow, Cow},
     cell::RefCell,
     cmp,
+    collections::BTreeMap,
     hash::{Hash, Hasher},
     iter,
     ops::Range,
@@ -551,6 +552,39 @@ impl LineLayout {
         })
     }
 
+    /// The line's clusters in the text's order, each as wide as it is. For measuring only.
+    fn in_text_order(&self) -> LineLayout {
+        let mut widths = BTreeMap::<usize, Pixels>::new();
+        let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs).peekable();
+        while let Some(glyph) = glyphs.next() {
+            let end = glyphs.peek().map_or(self.width, |next| next.position.x);
+            *widths.entry(glyph.index).or_default() += end - glyph.position.x;
+        }
+        let mut width = Pixels::ZERO;
+        let glyphs = widths.into_iter().map(|(index, advance)| {
+            let x = width;
+            width += advance;
+            ShapedGlyph {
+                id: HIDDEN_GLYPH,
+                position: point(x, Pixels::ZERO),
+                index,
+                is_emoji: false,
+            }
+        });
+        let glyphs = glyphs.collect();
+        LineLayout {
+            font_size: self.font_size,
+            width,
+            ascent: self.ascent,
+            descent: self.descent,
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            len: self.len,
+        }
+    }
+
     /// The width of the widest part no row prefers to break in, a word mostly: no wrap width makes
     /// the rows narrower without cutting one.
     fn min_content_width(&self, plan: &[Break]) -> Pixels {
@@ -697,8 +731,9 @@ pub struct InlineObjectPlacement {
     pub baseline_y: Pixels,
 }
 
-/// The glyph an inline object leaves room with. No font has it, and it is never painted.
-pub(super) const INLINE_OBJECT_GLYPH: GlyphId = GlyphId(u32::MAX);
+/// A glyph that is never painted, and no font has: it leaves room for an inline object, or stands
+/// where a space hangs.
+pub(super) const HIDDEN_GLYPH: GlyphId = GlyphId(u32::MAX);
 
 /// A cluster of glyphs as it stands on the unwrapped line.
 struct PlacedCluster {
@@ -1126,7 +1161,7 @@ impl<'a> PlacedLine<'a> {
     }
 
     fn inline_object_at(self, glyph: &ShapedGlyph) -> Option<&'a InlineObject> {
-        if glyph.id != INLINE_OBJECT_GLYPH {
+        if glyph.id != HIDDEN_GLYPH {
             return None;
         }
         let objects = self.inline_objects;
@@ -1342,6 +1377,155 @@ struct CachedLine {
 }
 
 impl CachedLine {
+    /// Shapes the rows of a line whose glyphs stand out of the text's order, as right to left ones
+    /// do, one by one. Cutting such a line at a width puts its last words on its first row, so its
+    /// rows are cut in the text's own order and each is set out by itself in the paragraph's direction,
+    /// as UAX #9 has it (L1 and L2 follow the breaking of lines). The rows are answered one after
+    /// another on one line, with where each begins. `None` where the line is wrapped as it stands: in
+    /// one row, in the text's order, or with a tab, whose stops count from the whole line's start.
+    fn shape_rows(
+        &self,
+        platform_text_system: &dyn PlatformTextSystem,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        adjustments: &LineAdjustments,
+        width: Pixels,
+        max_lines: Option<usize>,
+        scratch: &RefCell<WrapScratch>,
+    ) -> Option<(LineLayout, SmallVec<[WrapBoundary; 1]>)> {
+        if self.layout.width <= width
+            || self.layout.is_byte_ordered()
+            || max_lines == Some(1)
+            || text.contains('\t')
+        {
+            return None;
+        }
+        let in_text_order = CachedLine {
+            layout: Arc::new(self.layout.in_text_order()),
+            plan: Default::default(),
+        };
+        let rows = in_text_order.wrap_boundaries(text, width, max_lines, adjustments, scratch);
+        if rows.boundaries.is_empty() {
+            return None;
+        }
+        let starts = rows
+            .boundaries
+            .iter()
+            .map(|&at| in_text_order.layout.glyph(at).index);
+        let ends = starts.clone().chain([text.len()]);
+
+        // The paragraph's direction, said again at each row: its first letter may be of the other.
+        let is_right_to_left = text
+            .chars()
+            .find(|character| character.is_alphabetic())
+            .is_some_and(is_right_to_left);
+        let mark = if is_right_to_left {
+            "\u{200F}"
+        } else {
+            "\u{200E}"
+        };
+        let mut line = LineLayout {
+            font_size: self.layout.font_size,
+            ascent: self.layout.ascent,
+            descent: self.layout.descent,
+            len: text.len(),
+            ..Default::default()
+        };
+        let mut boundaries = SmallVec::new();
+        for (start, end) in [0].into_iter().chain(starts).zip(ends) {
+            // The spaces a row ends with hang past its edge.
+            let row = if end == text.len() {
+                &text[start..]
+            } else {
+                text[start..end].trim_end_matches(' ')
+            };
+            let row_end = start + row.len();
+            // A word cut in two keeps its letters joined at the cut, as they were measured.
+            let joiner = |at| {
+                if is_joined_at(text, at) {
+                    "\u{200D}"
+                } else {
+                    ""
+                }
+            };
+            let before = [mark, joiner(start)].concat();
+            let after = joiner(row_end);
+            let row_text = [&before, row, after].concat();
+            let mut row_runs = SmallVec::<[FontRun; 4]>::new();
+            let mut run_end = 0;
+            for run in runs {
+                let run_start = run_end;
+                run_end += run.len;
+                let len = run_end.min(row_end).saturating_sub(run_start.max(start));
+                if len > 0 {
+                    row_runs.push(FontRun { len, ..*run });
+                }
+            }
+            row_runs.first_mut()?.len += before.len();
+            row_runs.last_mut()?.len += after.len();
+            let mut shaped = adjustments
+                .slice(start..row_end, before.len(), after.len())
+                .shape_line(platform_text_system, &row_text, font_size, &row_runs);
+
+            let row_edge = if is_right_to_left {
+                let first = shaped.runs.iter().find_map(|run| run.glyphs.first());
+                first.map_or(Pixels::ZERO, |glyph| glyph.position.x.min(Pixels::ZERO))
+            } else {
+                shaped.width
+            };
+            let hanging = (row_end < end).then(|| ShapedRun {
+                font_id: row_runs[0].font_id,
+                glyphs: ShapedGlyphs::from_vec(vec![ShapedGlyph {
+                    id: HIDDEN_GLYPH,
+                    position: point(row_edge, Pixels::ZERO),
+                    index: before.len() + row.len(),
+                    is_emoji: false,
+                }]),
+            });
+            let at = if is_right_to_left {
+                0
+            } else {
+                shaped.runs.len()
+            };
+            shaped.runs.splice(at..at, hanging);
+            if start > 0 {
+                boundaries.push(WrapBoundary {
+                    run_ix: line.runs.len(),
+                    glyph_ix: 0,
+                });
+            }
+            let own = before.len()..before.len() + (end - start).min(row.len() + 1);
+            for run in shaped.runs {
+                let glyphs = run
+                    .glyphs
+                    .into_iter()
+                    .filter(|glyph| own.contains(&glyph.index));
+                let glyphs: ShapedGlyphs = glyphs
+                    .map(|glyph| ShapedGlyph {
+                        position: point(glyph.position.x + line.width, glyph.position.y),
+                        index: glyph.index - before.len() + start,
+                        ..glyph
+                    })
+                    .collect();
+                if !glyphs.is_empty() {
+                    line.runs.push(ShapedRun {
+                        font_id: run.font_id,
+                        glyphs,
+                    });
+                }
+            }
+            line.width += shaped.width;
+        }
+        // Each row begins a run: one that drew nothing would leave the next without its start.
+        let row_starts = boundaries.iter().map(|at: &WrapBoundary| at.run_ix);
+        let is_whole = row_starts
+            .chain([line.runs.len()])
+            .tuple_windows()
+            .all(|(start, end)| start < end);
+        is_whole.then_some((line, boundaries))
+    }
+
     fn wrap_boundaries(
         &self,
         text: &str,
@@ -1571,6 +1755,26 @@ impl LineLayoutCache {
                 adjustments,
                 None,
                 |line| {
+                    if let Some(width) = wrap_width
+                        && let Some((rows, boundaries)) = line.shape_rows(
+                            &*self.platform_text_system,
+                            &text,
+                            font_size,
+                            runs,
+                            adjustments,
+                            width,
+                            max_lines,
+                            &self.wrap_scratch,
+                        )
+                    {
+                        return Arc::new(WrappedLineLayout {
+                            unwrapped_layout: Arc::new(rows),
+                            wrap_boundaries: boundaries,
+                            hanging_widths: SmallVec::new(),
+                            inline_objects: adjustments.inline_objects.clone(),
+                            wrap_width,
+                        });
+                    }
                     let WrappedRows {
                         boundaries,
                         hanging_widths,
@@ -1690,14 +1894,8 @@ impl LineLayoutCache {
         }
         let (key, line) = previous_frame.lines.remove_entry(key).unwrap_or_else(|| {
             let text = SharedString::from(text);
-            let mut layout = adjustments.shape(&*self.platform_text_system, &text, font_size, runs);
-            adjustments.apply_letter_spacing(&mut layout);
-            adjustments.apply_tab_size(&mut layout, &text, |font_id| {
-                let runs = [FontRun { len: 1, font_id }];
-                self.platform_text_system
-                    .layout_line(" ", font_size, &runs)
-                    .width
-            });
+            let mut layout =
+                adjustments.shape_line(&*self.platform_text_system, &text, font_size, runs);
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -1861,6 +2059,66 @@ impl LineAdjustments {
         }
     }
 
+    /// What is adjusted in bytes `range` of the line, with `before` bytes put before them and
+    /// `after` bytes after, which have no width.
+    fn slice(&self, range: Range<usize>, before: usize, after: usize) -> Self {
+        let mut run_end = 0;
+        let mut letters: SmallVec<[LetterRun; 1]> = SmallVec::new();
+        for run in &self.letters {
+            let run_start = run_end;
+            run_end += run.len;
+            let len = run_end
+                .min(range.end)
+                .saturating_sub(run_start.max(range.start));
+            if len > 0 {
+                letters.push(LetterRun { len, ..run.clone() });
+            }
+        }
+        let unspaced = |run: &LetterRun, len| LetterRun {
+            len,
+            spacing: Pixels::ZERO,
+            ..run.clone()
+        };
+        if let Some(last) = letters.last().filter(|_| after > 0) {
+            letters.push(unspaced(last, after));
+        }
+        if let Some(first) = letters.first() {
+            letters.insert(0, unspaced(first, before));
+        }
+        let mut slice = Self {
+            letters,
+            wrap_options: self.wrap_options,
+            inline_objects: None,
+        };
+        if let Some(objects) = &self.inline_objects {
+            slice.push_inline_objects(objects, range);
+            if let Some(objects) = &mut slice.inline_objects {
+                for object in Arc::make_mut(objects) {
+                    object.range = object.range.start + before..object.range.end + before;
+                }
+            }
+        }
+        slice
+    }
+
+    fn shape_line(
+        &self,
+        platform_text_system: &dyn PlatformTextSystem,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+    ) -> LineLayout {
+        let mut layout = self.shape(platform_text_system, text, font_size, runs);
+        self.apply_letter_spacing(&mut layout);
+        self.apply_tab_size(&mut layout, text, |font_id| {
+            let runs = [FontRun { len: 1, font_id }];
+            platform_text_system
+                .layout_line(" ", font_size, &runs)
+                .width
+        });
+        layout
+    }
+
     /// Has the platform shape `text`. It shapes a line at one size, so the text is shaped apart
     /// where its letters change theirs, as fonts are, and joined on one baseline. An inline object
     /// stands between the parts beside it.
@@ -1935,7 +2193,7 @@ impl LineAdjustments {
                     line.runs.push(ShapedRun {
                         font_id: run.map_or(FontId(0), |run| run.font_id),
                         glyphs: ShapedGlyphs::from_vec(vec![ShapedGlyph {
-                            id: INLINE_OBJECT_GLYPH,
+                            id: HIDDEN_GLYPH,
                             position: point(line.width, Pixels::ZERO),
                             index: range.start,
                             is_emoji: false,
@@ -2061,6 +2319,27 @@ impl LineAdjustments {
         }
         layout.width += offset;
     }
+}
+
+/// Whether the script of `character` is written right to left: Hebrew, Arabic and what is beside them
+/// in Unicode.
+fn is_right_to_left(character: char) -> bool {
+    matches!(
+        character,
+        '\u{590}'..='\u{8FF}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+            | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}'
+    )
+}
+
+/// Whether `index` is between two right to left letters of one word.
+fn is_joined_at(text: &str, index: usize) -> bool {
+    let is_letter = |character: Option<char>| {
+        character.is_some_and(|character| character.is_alphabetic() && is_right_to_left(character))
+    };
+    is_letter(text[..index].chars().next_back()) && is_letter(text[index..].chars().next())
 }
 
 /// What stands on a line where its text is shaped apart.

@@ -1,4 +1,4 @@
-use super::line_layout::INLINE_OBJECT_GLYPH;
+use super::line_layout::HIDDEN_GLYPH;
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
     RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
@@ -660,7 +660,7 @@ fn paint_line(
                     glyphs = rest;
                     let run = window.prepare_glyph_run(&mut glyph_state, font_id, font_size, color);
                     for glyph in span {
-                        if glyph.id == INLINE_OBJECT_GLYPH {
+                        if glyph.id == HIDDEN_GLYPH {
                             continue;
                         }
                         let origin = point(
