@@ -1617,9 +1617,9 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
 struct PolychromeSprite {
     order: u32,
-    pad: u32,
+    brightness: f32,
     tile: AtlasTile,
-    grayscale: u32,
+    grayscale: f32,
     opacity: f32,
     bounds: Bounds,
     content_mask: ContentMask,
@@ -1638,7 +1638,8 @@ struct PolySpriteVarying {
     // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
-    @location(6) @interpolate(flat) grayscale: u32,
+    // Its grayscale and brightness.
+    @location(6) @interpolate(flat) color_filter: vec2<f32>,
     @location(7) @interpolate(flat) clip: u32,
 }
 
@@ -1661,13 +1662,14 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.position = to_device_position_impl(to_window(clipped.position, sprite.content_mask.clip));
     out.clip = sprite.content_mask.clip;
     out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
-    let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+    let simple = !has_rounded_corners(sprite.corner_radii) &&
+        sprite.grayscale == 0.0 && sprite.brightness == 1.0;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
-    out.grayscale = sprite.grayscale;
+    out.color_filter = vec2<f32>(sprite.grayscale, sprite.brightness);
     return out;
 }
 
@@ -1682,9 +1684,9 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return masked(blend_color(color, input.opacity), mask_alpha);
     }
 
-    if (input.grayscale != 0u) {
-        color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
-    }
+    let gray = vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS));
+    let filtered = mix(color.rgb, gray, input.color_filter.x) * input.color_filter.y;
+    color = vec4<f32>(saturate(filtered), color.a);
     let distance = quad_sdf(from_window(input.position.xy, input.clip), Bounds(input.bounds.xy, input.bounds.zw),
         vec4_to_corners(input.corner_radii));
     return masked(blend_color(color, input.opacity * saturate(0.5 - distance)), mask_alpha);

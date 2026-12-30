@@ -3614,7 +3614,7 @@ mod tests {
                         sprite.order,
                         sprite.bounds,
                         sprite.content_mask,
-                        sprite.grayscale,
+                        (sprite.grayscale, sprite.brightness),
                         sprite.opacity,
                         sprite.corner_radii,
                     )
@@ -3666,7 +3666,7 @@ mod tests {
             u32,
             Bounds<ScaledPixels>,
             ContentMask<ScaledPixels>,
-            crate::PaddedBool32,
+            (f32, f32),
             f32,
             Corners<ScaledPixels>,
         ),

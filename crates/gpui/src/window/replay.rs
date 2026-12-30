@@ -23,7 +23,7 @@ struct ViewCacheKey {
     text_style: TextStyle,
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
-    opacity_bits: u32,
+    effect_bits: [u32; 3],
 }
 
 impl Window {
@@ -50,7 +50,7 @@ impl Window {
                     content_mask: window.content_mask(),
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
-                    opacity_bits: window.element_opacity().to_bits(),
+                    effect_bits: window.element_effect_bits(),
                 };
 
                 if let Some(recording) = slot.as_ref()
@@ -115,11 +115,11 @@ impl Window {
                 global_id.unwrap(),
                 |recording, window| {
                     let recording = recording.as_mut().unwrap();
-                    let opacity_bits = window.element_opacity().to_bits();
+                    let effect_bits = window.element_effect_bits();
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
-                    // known until prepaint finishes. Keep the opacity that actually produced the
-                    // output and schedule a correction if replay used a different opacity.
+                    // known until prepaint finishes. Keep the effects that actually produced the
+                    // output and schedule a correction if replay used different ones.
                     if let Some(element) = element {
                         let layout_start = window.text_system.layout_index();
                         let accessed_entities = window.record_paint(recording.record, |window| {
@@ -132,7 +132,7 @@ impl Window {
                             window.rendered_frame.records.generation(),
                             layout_start..window.text_system.layout_index(),
                         );
-                        recording.cache_key.opacity_bits = opacity_bits;
+                        recording.cache_key.effect_bits = effect_bits;
                     } else {
                         window.reuse_paint_record(
                             recording.record,
@@ -140,7 +140,7 @@ impl Window {
                             &mut recording.paint_layouts,
                         );
                         window.rebind_reused_outer_groups(recording.record, cx);
-                        if recording.cache_key.opacity_bits != opacity_bits {
+                        if recording.cache_key.effect_bits != effect_bits {
                             window.request_animation_frame();
                         }
                     }

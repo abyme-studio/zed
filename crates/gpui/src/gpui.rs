@@ -162,10 +162,10 @@ pub use assets::{
 };
 pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use color::{
-    Background, ColorSpace, Hsla, LinearColorStop, PatternLines, Rgba, black, blue, checkerboard,
-    green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_dots, pattern_lines,
-    pattern_slash, radial_gradient, red, rgb, rgba, solid_background, swap_rgba_pa_to_bgra,
-    transparent_black, transparent_white, white, yellow,
+    Background, ColorFilter, ColorSpace, Hsla, LinearColorStop, PatternLines, Rgba, black, blue,
+    checkerboard, green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_dots,
+    pattern_lines, pattern_slash, radial_gradient, red, rgb, rgba, solid_background,
+    swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 #[cfg(feature = "profiler")]
 pub use debug_overlay::DebugFrameOverlayMode;

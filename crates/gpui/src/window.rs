@@ -30,11 +30,11 @@ use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, Clip, ClipId, ContentMask, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
-    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
-    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    BoxShadow, Capslock, Clip, ClipId, ColorFilter, ContentMask, Context, Corners, CursorHideMode,
+    CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
+    FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+    HitboxId, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent,
+    KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
     MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
@@ -1386,6 +1386,7 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    color_filter: ColorFilter,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2562,6 +2563,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            color_filter: ColorFilter::default(),
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3788,10 +3790,7 @@ impl Window {
             wave_thickness: self.wave_thickness(style.thickness),
             bounds: self.underline_bounds(origin, width, style),
             content_mask: self.snapped_content_mask(),
-            color: style
-                .color
-                .unwrap_or_default()
-                .opacity(self.element_opacity()),
+            color: self.painted_color(style.color.unwrap_or_default()),
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
         }
@@ -5103,6 +5102,40 @@ impl Window {
         result
     }
 
+    /// Applies the opacity and the color filter that `style` asks for to what `f` paints, over
+    /// those of the element's ancestors.
+    pub(crate) fn with_element_effects<R>(
+        &mut self,
+        style: &Style,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous_filter = self.color_filter;
+        self.color_filter = previous_filter.then(style.grayscale, style.brightness);
+        let result = self.with_element_opacity(style.opacity, f);
+        self.color_filter = previous_filter;
+        result
+    }
+
+    /// All that changes what a cached view's element paints without the view rendering again.
+    pub(crate) fn element_effect_bits(&self) -> [u32; 3] {
+        let ColorFilter {
+            grayscale,
+            brightness,
+        } = self.color_filter;
+        [self.element_opacity, grayscale, brightness].map(f32::to_bits)
+    }
+
+    /// `color` under the current opacity and color filter.
+    fn painted_color(&self, color: Hsla) -> Hsla {
+        self.color_filter.apply(color).opacity(self.element_opacity)
+    }
+
+    fn painted_background(&self, background: Background) -> Background {
+        background
+            .filter(self.color_filter)
+            .opacity(self.element_opacity)
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -5451,7 +5484,6 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
         for shadow in shadows {
             if shadow.inset {
                 continue;
@@ -5469,7 +5501,7 @@ impl Window {
                 bounds: shape_bounds.dilate(blur_radius * 3.),
                 content_mask,
                 corner_radii: Corners::default(),
-                color: shadow.color.opacity(opacity),
+                color: self.painted_color(shadow.color),
                 shape_bounds,
                 shape_corner_radii: corner_radii
                     .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
@@ -5493,7 +5525,6 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
@@ -5509,7 +5540,7 @@ impl Window {
                 bounds: element_bounds,
                 content_mask,
                 corner_radii: element_corner_radii,
-                color: shadow.color.opacity(opacity),
+                color: self.painted_color(shadow.color),
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
@@ -5574,7 +5605,6 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let corner_radii =
@@ -5583,8 +5613,8 @@ impl Window {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
-            border_color: quad.border_color.opacity(opacity),
+            background: self.painted_background(quad.background),
+            border_color: self.painted_color(quad.border_color),
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
@@ -5692,13 +5722,12 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
-        let opacity = self.element_opacity();
-        let color: Background = color.into();
+        let color = self.painted_background(color.into());
         self.rendered_frame.insert_primitive(PaintedPath::new(
             path,
             scale_factor,
             content_mask,
-            color.opacity(opacity),
+            color,
         ));
     }
 
@@ -5733,15 +5762,13 @@ impl Window {
             origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
             size: size(self.snap_stroke(width), self.snap_stroke(height)),
         };
-        let opacity = self.element_opacity();
-
         self.rendered_frame.insert_primitive(Underline {
             order: 0,
             wave_thickness: self.wave_thickness(style.thickness),
             bounds,
             content_mask: self.snapped_content_mask(),
             thickness: self.snap_stroke(style.thickness),
-            color: style.color.unwrap_or_default().opacity(opacity),
+            color: self.painted_color(style.color.unwrap_or_default()),
             wavy: false.into(),
         });
     }
@@ -5820,8 +5847,9 @@ impl Window {
         }
         if state.raw_color != Some(color) {
             state.raw_color = Some(color);
-            state.dilation = self.text_system().glyph_dilation_for_color(color);
-            state.color = color.opacity(self.element_opacity);
+            let filtered = self.color_filter.apply(color);
+            state.dilation = self.text_system().glyph_dilation_for_color(filtered);
+            state.color = filtered.opacity(self.element_opacity);
         }
         PreparedGlyphRun {
             place: state.place,
@@ -5949,8 +5977,8 @@ impl Window {
         )? {
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
-                grayscale: false.into(),
+                brightness: self.color_filter.brightness,
+                grayscale: self.color_filter.grayscale,
                 bounds,
                 corner_radii: Default::default(),
                 content_mask: state.place.content_mask,
@@ -5991,7 +6019,6 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
         let mask_size = bounds
@@ -6037,7 +6064,7 @@ impl Window {
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
             content_mask,
-            color: color.opacity(element_opacity),
+            color: self.painted_color(color),
             tile: entry.tile,
             transformation,
         };
@@ -6157,8 +6184,12 @@ impl Window {
 
         self.rendered_frame.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
-            grayscale: grayscale.into(),
+            brightness: self.color_filter.brightness,
+            grayscale: if grayscale {
+                1.
+            } else {
+                self.color_filter.grayscale
+            },
             bounds: visible_bounds_snapped,
             content_mask,
             corner_radii,
@@ -14432,5 +14463,61 @@ mod transformation_tests {
             [0.25, 0.5, 1., 2., 4.].map(glyph_scale),
             [0.25, 0.5, 1., 2., 4.]
         );
+    }
+}
+
+#[cfg(test)]
+mod color_filter_tests {
+    use super::*;
+    use crate::{
+        AnyView, Context, IntoElement, Render, StyleRefinement, Styled as _, TestAppContext, div,
+        px,
+    };
+
+    struct Red;
+
+    impl Render for Red {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(20.)).bg(crate::red())
+        }
+    }
+
+    struct Grayed {
+        view: Entity<Red>,
+        amount: f32,
+    }
+
+    impl Render for Grayed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let view = AnyView::from(self.view.clone());
+            div()
+                .size_full()
+                .filter_grayscale(self.amount)
+                .child(view.cached(StyleRefinement::default().size_full()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_cached_view_follows_the_filter_around_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| Grayed {
+            view: cx.new(|_| Red),
+            amount: 0.,
+        });
+        for amount in [0., 1., 0.] {
+            window
+                .update(cx, |root, _, cx| {
+                    root.amount = amount;
+                    cx.notify();
+                })
+                .expect("the window is open");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                let color = quads.last().expect("the box").background.solid;
+                let expected = ColorFilter::default().then(Some(amount), None);
+                assert_eq!(color, expected.apply(crate::red()));
+            })
+            .expect("draw window");
+        }
     }
 }

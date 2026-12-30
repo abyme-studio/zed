@@ -619,9 +619,9 @@ fn a_clip_turns_what_is_drawn_under_it() -> Result<()> {
             "polychrome sprite",
             PolychromeSprite {
                 order: 0,
-                pad: 0,
+                brightness: 1.,
                 tile,
-                grayscale: false.into(),
+                grayscale: 0.,
                 opacity: 1.,
                 bounds,
                 content_mask: quad.content_mask,
@@ -660,6 +660,41 @@ fn a_clip_turns_what_is_drawn_under_it() -> Result<()> {
                 "{name} at ({x}, {y}) was {actual:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// An image is grayed and dimmed by the color filter it is drawn under.
+#[test]
+fn an_image_is_grayed_and_dimmed() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let tile = insert_image(&*renderer.sprite_atlas(), 1, device_size(1, 1), &bgra(RED))?;
+    let quad = solid_quad(0., 0., 16., 16., gpui::black());
+    for (grayscale, brightness, color) in [
+        (0., 1., RED),
+        (1., 1., [54, 54, 54, 255]),
+        (0.5, 1., [155, 27, 27, 255]),
+        (1., 2., [108, 108, 108, 255]),
+        (0., 0.5, [128, 0, 0, 255]),
+    ] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            brightness,
+            tile,
+            grayscale,
+            opacity: 1.,
+            bounds: quad.bounds,
+            content_mask: quad.content_mask,
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+        let actual = rgba_pixel(&image, 8, 8);
+        assert!(
+            colors_match(actual, color),
+            "{grayscale} {brightness} was {actual:?}"
+        );
     }
     Ok(())
 }
@@ -709,9 +744,9 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
     let mut scene = Scene::default();
     scene.insert_primitive(PolychromeSprite {
         order: 0,
-        pad: 0,
+        brightness: 1.,
         tile,
-        grayscale: false.into(),
+        grayscale: 0.,
         opacity: 1.0,
         bounds,
         content_mask: ContentMask {

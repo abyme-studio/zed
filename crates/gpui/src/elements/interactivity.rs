@@ -2237,7 +2237,7 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
-                                let result = window.with_element_opacity(style.opacity, |window| {
+                                let result = window.with_element_effects(&style, |window| {
                                     f(&style, scroll_offset, hitbox, window, cx)
                                 });
                                 if pushed_group {
@@ -2401,7 +2401,7 @@ impl Interactivity {
 
                 let transformation = style.transformation_matrix(bounds);
                 window.with_transformation(transformation, |window| {
-                    window.with_element_opacity(style.opacity, |window| {
+                    window.with_element_effects(&style, |window| {
                         style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                             window.with_text_style(style.text_style().cloned(), |window| {
                                 window.with_content_mask(
