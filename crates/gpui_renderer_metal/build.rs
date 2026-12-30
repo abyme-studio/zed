@@ -246,6 +246,9 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "Hsla".into(),
         "ContentMask".into(),
         "ClipId".into(),
+        "Clip".into(),
+        "BlurInputIndex".into(),
+        "BlurParams".into(),
         "Uniforms".into(),
         "AtlasTile".into(),
         "GlobalInputIndex".into(),
@@ -275,6 +278,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
     // Source files from gpui that define types used in shaders
     let gpui_src_paths = [
         gpui_dir.join("src/scene.rs"),
+        gpui_dir.join("src/scene/clips.rs"),
         gpui_dir.join("src/path.rs"),
         gpui_dir.join("src/transformation.rs"),
         gpui_dir.join("src/geometry.rs"),
@@ -283,7 +287,10 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
     ];
 
     // Source files from this crate
-    let local_src_paths = [crate_dir.join("src/metal_renderer.rs")];
+    let local_src_paths = [
+        crate_dir.join("src/metal_renderer.rs"),
+        crate_dir.join("src/metal_blur.rs"),
+    ];
 
     for src_path in gpui_src_paths.iter().chain(local_src_paths.iter()) {
         println!("cargo:rerun-if-changed={}", src_path.display());

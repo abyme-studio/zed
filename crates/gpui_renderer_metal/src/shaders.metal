@@ -12,17 +12,20 @@ float4 srgb_to_oklab(float4 color);
 float4 oklab_to_srgb(float4 color);
 float4 to_device_position_impl(float2 position,
                                constant Size_DevicePixels *viewport_size);
-float4 to_device_position(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                          constant Size_DevicePixels *viewport_size);
-float4 to_device_position_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                          TransformationMatrix transformation,
-                          constant Size_DevicePixels *input_viewport_size);
 
 float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
                         constant Size_DevicePixels *atlas_size);
 float4 tile_texel_centers(AtlasTile tile, constant Size_DevicePixels *atlas_size);
-float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                               Bounds_ScaledPixels clip_bounds, TransformationMatrix transformation);
+float4 distance_from_clip_rect(float2 position, Bounds_ScaledPixels clip_bounds);
+
+constant uint CLIP_CUTS_TO_BOUNDS = 1u;
+constant uint CLIP_FADES = 2u;
+
+float2 transform_point(TransformationMatrix transformation, float2 point);
+float2 to_window(float2 position, ClipId clip_id, constant Clip *clips);
+float2 from_window(float2 position, ClipId clip_id, constant Clip *clips);
+float clip_alpha(float2 position, ClipId clip_id, constant Clip *clips);
+float4 masked(float4 color, float mask_alpha);
 
 struct ClippedVertex {
   float2 position;
@@ -65,6 +68,7 @@ struct QuadFragmentInput {
   float4 position [[position]];
   float4 border_color [[flat]];
   PreparedBackground background;
+  uint clip [[flat]];
 };
 
 constant float4 CULLED_POSITION = float4(0., 0., 0., 1.);
@@ -77,7 +81,7 @@ float quad_depth(uint quad_id, float depth_scale) {
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
-         !has_border(quad.border_widths);
+         !has_border(quad.border_widths) && quad.content_mask.clip == 0u;
 }
 
 vertex QuadFragmentInput quad_vertex(
@@ -85,7 +89,8 @@ vertex QuadFragmentInput quad_vertex(
     constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   Quad quad = quads[quad_id];
   if (is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
@@ -96,8 +101,8 @@ vertex QuadFragmentInput quad_vertex(
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   ClippedVertex clipped =
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position = to_device_position_impl(
+      to_window(clipped.position, quad.content_mask.clip, clips), viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
@@ -107,24 +112,36 @@ vertex QuadFragmentInput quad_vertex(
       quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
       device_position,
       border_color,
-      background};
+      background,
+      quad.content_mask.clip};
 }
+
+float4 quad_color(QuadFragmentInput input, constant Quad *quads, float2 position);
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
-                              [[buffer(QuadInputIndex_Quads)]]) {
+                              [[buffer(QuadInputIndex_Quads)]],
+                              constant Clip *clips
+                              [[buffer(GlobalInputIndex_Clips)]]) {
+  float4 color =
+      quad_color(input, quads, from_window(input.position.xy, input.clip, clips));
+  return masked(color, clip_alpha(input.position.xy, input.clip, clips));
+}
+
+// `position` is in the quad's coordinates.
+float4 quad_color(QuadFragmentInput input, constant Quad *quads, float2 position) {
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return input.background.color0;
   }
 
   Quad quad = quads[input.quad_id];
   float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+                                       quad.bounds, position);
 
   // A radial gradient with a ring: drawn only in a band that wide inside the
   // quad's rounded edge, its border unused.
   if (quad.background.tag == 6 && quad.background.gradient_angle_or_pattern_height > 0.0) {
-    float edge = quad_sdf(input.position.xy, quad.bounds, quad.corner_radii);
+    float edge = quad_sdf(position, quad.bounds, quad.corner_radii);
     float ring = quad.background.gradient_angle_or_pattern_height;
     return background * float4(1.0, 1.0, 1.0, saturate(0.5 - edge) * saturate(ring + 0.5 + edge));
   }
@@ -133,7 +150,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
   float2 half_size = size / 2.0;
-  float2 point = input.position.xy - float2(quad.bounds.origin.x, quad.bounds.origin.y);
+  float2 point = position - float2(quad.bounds.origin.x, quad.bounds.origin.y);
   float2 center_to_point = point - half_size;
 
   // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -520,6 +537,7 @@ struct ShadowFragmentInput {
   float4 position [[position]];
   float4 color [[flat]];
   uint shadow_id [[flat]];
+  uint clip [[flat]];
   float4 blur_shape [[flat]];
   float4 blur_r1 [[flat]];
   float4 blur_exponent [[flat]];
@@ -588,14 +606,15 @@ vertex ShadowFragmentInput shadow_vertex(
     uint vertex_id [[vertex_id]], uint shadow_id [[instance_id]],
     constant Shadow *shadows [[buffer(ShadowInputIndex_Shadows)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
 
   ClippedVertex clipped =
       clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position = to_device_position_impl(
+      to_window(clipped.position, shadow.content_mask.clip, clips), viewport_size);
   float4 color = hsla_to_rgba(shadow.color);
   PreparedBlurredRoundedRect blur = prepare_blurred_rounded_rect(
       float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
@@ -605,6 +624,7 @@ vertex ShadowFragmentInput shadow_vertex(
       device_position,
       color,
       shadow_id,
+      shadow.content_mask.clip,
       blur.shape,
       blur.r1,
       blur.exponent,
@@ -613,12 +633,15 @@ vertex ShadowFragmentInput shadow_vertex(
 
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
-                                [[buffer(ShadowInputIndex_Shadows)]]) {
+                                [[buffer(ShadowInputIndex_Shadows)]],
+                                constant Clip *clips
+                                [[buffer(GlobalInputIndex_Clips)]]) {
   Shadow shadow = shadows[input.shadow_id];
+  float2 position = from_window(input.position.xy, input.clip, clips);
 
   float alpha;
   if (shadow.blur_radius == 0.) {
-    float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
+    float distance = quad_sdf(position, shadow.shape_bounds,
                               shadow.shape_corner_radii);
     alpha = saturate(0.5 - distance);
   } else {
@@ -627,7 +650,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     float2 center = origin + size / 2.;
     PreparedBlurredRoundedRect blur = {input.blur_shape, input.blur_r1,
                                        input.blur_exponent, input.blur_scale};
-    alpha = blurred_rounded_rect(input.position.xy - center, blur);
+    alpha = blurred_rounded_rect(position - center, blur);
   }
 
   if (shadow.inset != 0u) {
@@ -635,53 +658,62 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
     float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        quad_sdf(position, shadow.bounds, shadow.corner_radii);
     alpha *= saturate(0.5 - element_distance);
   }
 
-  return input.color * float4(1., 1., 1., alpha);
+  return masked(input.color,
+                alpha * clip_alpha(input.position.xy, input.clip, clips));
 }
 
 struct UnderlineFragmentInput {
   float4 position [[position]];
   float4 color [[flat]];
   uint underline_id [[flat]];
+  uint clip [[flat]];
 };
 
 vertex UnderlineFragmentInput underline_vertex(
     uint vertex_id [[vertex_id]], uint underline_id [[instance_id]],
     constant Underline *underlines [[buffer(UnderlineInputIndex_Underlines)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Underline underline = underlines[underline_id];
   ClippedVertex clipped = clip_to_mask(unit_vertex, underline.bounds,
                                        underline.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position = to_device_position_impl(
+      to_window(clipped.position, underline.content_mask.clip, clips), viewport_size);
   float4 color = hsla_to_rgba(underline.color);
   return UnderlineFragmentInput{
       device_position,
       color,
-      underline_id | (underline.wavy == 0u ? SIMPLE_PRIMITIVE_FLAG : 0u)};
+      underline_id | (underline.wavy == 0u ? SIMPLE_PRIMITIVE_FLAG : 0u),
+      underline.content_mask.clip};
 }
 
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
                                    constant Underline *underlines
-                                   [[buffer(UnderlineInputIndex_Underlines)]]) {
+                                   [[buffer(UnderlineInputIndex_Underlines)]],
+                                   constant Clip *clips
+                                   [[buffer(GlobalInputIndex_Clips)]]) {
   const float WAVE_FREQUENCY = 2.0;
   const float WAVE_HEIGHT_RATIO = 0.8;
 
+  float mask_alpha = clip_alpha(input.position.xy, input.clip, clips);
   if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return input.color;
+    return masked(input.color, mask_alpha);
   }
+
+  float2 position = from_window(input.position.xy, input.clip, clips);
 
   Underline underline = underlines[input.underline_id];
   float half_thickness = underline.thickness * 0.5;
   float2 origin =
       float2(underline.bounds.origin.x, underline.bounds.origin.y);
 
-  float2 st = ((input.position.xy - origin) / underline.bounds.size.height) -
+  float2 st = ((position - origin) / underline.bounds.size.height) -
               float2(0., 0.5);
   float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.height;
   float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
@@ -694,7 +726,7 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   float distance_from_bottom_border = distance_in_pixels + half_thickness;
   float alpha = saturate(
       0.5 - max(-distance_from_bottom_border, distance_from_top_border));
-  return input.color * float4(1., 1., 1., alpha);
+  return masked(input.color, alpha * mask_alpha);
 }
 
 struct MonochromeSpriteFragmentInput {
@@ -703,6 +735,7 @@ struct MonochromeSpriteFragmentInput {
   float4 color [[flat]];
   float4 clip_distance;
   float4 tile_texel_centers [[flat]];
+  uint clip [[flat]];
 };
 
 vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
@@ -711,13 +744,18 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
-    [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
+    [[buffer(SpriteInputIndex_AtlasTextureSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   MonochromeSprite sprite = sprites[sprite_id];
-  float4 device_position =
-      to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
-  float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
-                                                 sprite.content_mask.bounds, sprite.transformation);
+  float2 position = transform_point(
+      sprite.transformation,
+      unit_vertex * float2(sprite.bounds.size.width, sprite.bounds.size.height) +
+          float2(sprite.bounds.origin.x, sprite.bounds.origin.y));
+  float4 device_position = to_device_position_impl(
+      to_window(position, sprite.content_mask.clip, clips), viewport_size);
+  float4 clip_distance =
+      distance_from_clip_rect(position, sprite.content_mask.bounds);
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
   float4 color = hsla_to_rgba(sprite.color);
   return MonochromeSpriteFragmentInput{
@@ -725,12 +763,14 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
       tile_position,
       color,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
-      tile_texel_centers(sprite.tile, atlas_size)};
+      tile_texel_centers(sprite.tile, atlas_size),
+      sprite.content_mask.clip};
 }
 
 fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   if (any(input.clip_distance < float4(0.0))) {
     return float4(0.0);
@@ -742,9 +782,8 @@ fragment float4 monochrome_sprite_fragment(
   float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
                                input.tile_texel_centers.zw);
   float4 sample = atlas_texture.sample(atlas_texture_sampler, tile_position);
-  float4 color = input.color;
-  color.a *= sample.a;
-  return color;
+  return masked(input.color,
+                sample.a * clip_alpha(input.position.xy, input.clip, clips));
 }
 
 struct PolychromeSpriteFragmentInput {
@@ -753,6 +792,7 @@ struct PolychromeSpriteFragmentInput {
   uint sprite_id [[flat]];
   float opacity [[flat]];
   float4 tile_texel_centers [[flat]];
+  uint clip [[flat]];
 };
 
 vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
@@ -761,13 +801,14 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
-    [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
+    [[buffer(SpriteInputIndex_AtlasTextureSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   PolychromeSprite sprite = sprites[sprite_id];
   ClippedVertex clipped =
       clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position = to_device_position_impl(
+      to_window(clipped.position, sprite.content_mask.clip, clips), viewport_size);
   float2 tile_position =
       to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
   bool simple =
@@ -778,12 +819,14 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
       tile_position,
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
       sprite.opacity,
-      tile_texel_centers(sprite.tile, atlas_size)};
+      tile_texel_centers(sprite.tile, atlas_size),
+      sprite.content_mask.clip};
 }
 
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
@@ -791,8 +834,9 @@ fragment float4 polychrome_sprite_fragment(
   float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
                                input.tile_texel_centers.zw);
   float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
+  color.a *= input.opacity * clip_alpha(input.position.xy, input.clip, clips);
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return float4(color.rgb, color.a * input.opacity);
+    return color;
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
@@ -800,8 +844,9 @@ fragment float4 polychrome_sprite_fragment(
   color.rgb = saturate(mix(color.rgb, float3(gray), sprite.grayscale) *
                        sprite.brightness);
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-  color.a *= input.opacity * saturate(0.5 - distance);
+      quad_sdf(from_window(input.position.xy, input.clip, clips), sprite.bounds,
+               sprite.corner_radii);
+  color.a *= saturate(0.5 - distance);
   return color;
 }
 
@@ -810,6 +855,7 @@ struct PathTileFragmentInput {
   uint tile_id [[flat]];
   float4 curve_box [[flat]];
   PreparedBackground background;
+  uint clip [[flat]];
 };
 
 vertex PathTileFragmentInput path_tile_vertex(
@@ -817,7 +863,8 @@ vertex PathTileFragmentInput path_tile_vertex(
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   PathTile tile = tiles[tile_id];
   PathPaint paint = paints[tile.paint];
 
@@ -835,11 +882,13 @@ vertex PathTileFragmentInput path_tile_vertex(
              (vertex_id & 2u) != 0u ? bottom_right.y : top_left.y);
 
   return PathTileFragmentInput{
-      to_device_position_impl(position, viewport_size),
+      to_device_position_impl(
+          to_window(position, paint.content_mask.clip, clips), viewport_size),
       tile_id,
       float4(tile.curves_top_left.x, tile.curves_top_left.y,
              tile.curves_bottom_right.x, tile.curves_bottom_right.y),
-      prepare_background(paint.color)};
+      prepare_background(paint.color),
+      paint.content_mask.clip};
 }
 
 // Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
@@ -914,11 +963,14 @@ fragment float4 path_tile_fragment(
     PathTileFragmentInput input [[stage_in]],
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
-    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
-  float2 center = floor(input.position.xy) + 0.5;
+    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
+  float2 pixel_center = floor(input.position.xy) + 0.5;
+  float2 center = from_window(pixel_center, input.clip, clips);
+  float mask_alpha = clip_alpha(pixel_center, input.clip, clips);
   if (input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-    return input.background.color0;
+    return masked(input.background.color0, mask_alpha);
   }
   PathTile tile = tiles[input.tile_id];
   PathPaint paint = paints[tile.paint];
@@ -954,18 +1006,20 @@ fragment float4 path_tile_fragment(
   }
 
   float4 color = background_color(input.background, paint.color,
-                                  paint.bounds, input.position.xy);
-  return float4(color.rgb, color.a * coverage);
+                                  paint.bounds, center);
+  return masked(color, coverage * mask_alpha);
 }
 
 struct SurfaceVertexOutput {
   float4 position [[position]];
   float2 texture_position;
+  uint clip [[flat]];
 };
 
 struct SurfaceFragmentInput {
   float4 position [[position]];
   float2 texture_position;
+  uint clip [[flat]];
 };
 
 vertex SurfaceVertexOutput surface_vertex(
@@ -974,22 +1028,26 @@ vertex SurfaceVertexOutput surface_vertex(
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *texture_size
-    [[buffer(SurfaceInputIndex_TextureSize)]]) {
+    [[buffer(SurfaceInputIndex_TextureSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   SurfaceBounds surface = surfaces[surface_id];
   ClippedVertex clipped =
       clip_to_mask(unit_vertex, surface.bounds, surface.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position = to_device_position_impl(
+      to_window(clipped.position, surface.content_mask.clip, clips), viewport_size);
   // We are going to copy the whole texture, so the texture position corresponds
   // to the vertex's position within the unclipped surface bounds.
   float2 texture_position = clipped.unit_vertex;
   return SurfaceVertexOutput{
       device_position,
-      texture_position};
+      texture_position,
+      surface.content_mask.clip};
 }
 
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
+                                 constant Clip *clips
+                                 [[buffer(GlobalInputIndex_Clips)]],
                                  texture2d<float> y_texture
                                  [[texture(SurfaceInputIndex_YTexture)]],
                                  texture2d<float> cb_cr_texture
@@ -1004,29 +1062,113 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
-  return ycbcrToRGBTransform * ycbcr;
+  return masked(ycbcrToRGBTransform * ycbcr,
+                clip_alpha(input.position.xy, input.clip, clips));
 }
 
 struct NativeViewVertexOutput {
   float4 position [[position]];
+  uint clip [[flat]];
 };
 
 vertex NativeViewVertexOutput native_view_vertex(
     uint vertex_id [[vertex_id]], uint native_view_id [[instance_id]],
     constant SurfaceBounds *native_views [[buffer(SurfaceInputIndex_Surfaces)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   SurfaceBounds native_view = native_views[native_view_id];
   ClippedVertex clipped = clip_to_mask(unit_vertex, native_view.bounds,
                                        native_view.content_mask.bounds);
   return NativeViewVertexOutput{
-      to_device_position_impl(clipped.position, viewport_size)};
+      to_device_position_impl(
+          to_window(clipped.position, native_view.content_mask.clip, clips),
+          viewport_size),
+      native_view.content_mask.clip};
 }
 
-// The pipeline does not blend, so this erases what was drawn beneath the view.
-fragment float4 native_view_fragment(NativeViewVertexOutput input [[stage_in]]) {
-  return float4(0.);
+// The pipeline takes this much of what was drawn beneath the view away.
+fragment float4 native_view_fragment(
+    NativeViewVertexOutput input [[stage_in]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]]) {
+  return float4(0., 0., 0., clip_alpha(input.position.xy, input.clip, clips));
+}
+
+struct BlurVertexOutput {
+  float4 position [[position]];
+};
+
+// One triangle that covers the viewport.
+vertex BlurVertexOutput blur_vertex(uint vertex_id [[vertex_id]]) {
+  float2 unit_vertex = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+  return BlurVertexOutput{
+      float4(unit_vertex * float2(2., -2.) + float2(-1., 1.), 0., 1.)};
+}
+
+// Every pass keeps the region at the source's origin; what is past the region
+// isn't part of it.
+float4 blur_sample(float2 texel, constant BlurParams &blur,
+                   texture2d<float> source) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear);
+  float2 region_size = float2(blur.region.size.width, blur.region.size.height);
+  float2 last = max(region_size / blur.source_scale - 0.5, float2(0.5));
+  float2 position = clamp(texel, float2(0.5), last) /
+                    float2(source.get_width(), source.get_height());
+  return source.sample(source_sampler, position);
+}
+
+float4 blur_up(float2 texel, constant BlurParams &blur, texture2d<float> source) {
+  float h = blur.offset;
+  float4 straight = blur_sample(texel + float2(-2. * h, 0.), blur, source) +
+                    blur_sample(texel + float2(2. * h, 0.), blur, source) +
+                    blur_sample(texel + float2(0., -2. * h), blur, source) +
+                    blur_sample(texel + float2(0., 2. * h), blur, source);
+  float4 diagonal = blur_sample(texel + float2(-h, -h), blur, source) +
+                    blur_sample(texel + float2(h, h), blur, source) +
+                    blur_sample(texel + float2(h, -h), blur, source) +
+                    blur_sample(texel + float2(-h, h), blur, source);
+  return (straight + diagonal * 2.) / 12.;
+}
+
+fragment float4 blur_down_fragment(
+    BlurVertexOutput input [[stage_in]],
+    constant BlurParams &blur [[buffer(BlurInputIndex_Params)]],
+    texture2d<float> source [[texture(BlurInputIndex_Source)]]) {
+  float2 texel = input.position.xy * blur.destination_scale / blur.source_scale;
+  float h = blur.offset;
+  return (blur_sample(texel, blur, source) * 4. +
+          blur_sample(texel + float2(-h, -h), blur, source) +
+          blur_sample(texel + float2(h, h), blur, source) +
+          blur_sample(texel + float2(h, -h), blur, source) +
+          blur_sample(texel + float2(-h, h), blur, source)) /
+         8.;
+}
+
+fragment float4 blur_up_fragment(
+    BlurVertexOutput input [[stage_in]],
+    constant BlurParams &blur [[buffer(BlurInputIndex_Params)]],
+    texture2d<float> source [[texture(BlurInputIndex_Source)]]) {
+  return blur_up(input.position.xy * blur.destination_scale / blur.source_scale,
+                 blur, source);
+}
+
+// Back into the target, inside the box's corners and its clip. It replaces what
+// was there, which may be translucent, rather than being blended over it.
+fragment float4 blur_back_fragment(
+    BlurVertexOutput input [[stage_in]],
+    constant BlurParams &blur [[buffer(BlurInputIndex_Params)]],
+    constant Clip *clips [[buffer(GlobalInputIndex_Clips)]],
+    texture2d<float> source [[texture(BlurInputIndex_Source)]],
+    texture2d<float> sharp_texture [[texture(BlurInputIndex_Sharp)]]) {
+  float2 in_region = input.position.xy -
+                     float2(blur.region.origin.x, blur.region.origin.y);
+  float4 sharp = sharp_texture.read(uint2(in_region));
+  float4 blurred = blur_up(in_region / blur.source_scale, blur, source);
+  float alpha =
+      saturate(0.5 - quad_sdf(input.position.xy, blur.bounds, blur.corner_radii)) *
+      clip_alpha(input.position.xy, blur.clip, clips);
+  return mix(sharp, blurred, alpha);
 }
 
 float4 hsla_to_rgba(Hsla hsla) {
@@ -1136,37 +1278,54 @@ float4 to_device_position_impl(float2 position,
   return float4(device_position, 0., 1.);
 }
 
-float4 to_device_position(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                          constant Size_DevicePixels *input_viewport_size) {
-  float2 position =
-      unit_vertex * float2(bounds.size.width, bounds.size.height) +
-      float2(bounds.origin.x, bounds.origin.y);
-  return to_device_position_impl(position, input_viewport_size);
+float2 transform_point(TransformationMatrix transformation, float2 point) {
+  // The matrix is stored row by row.
+  return float2(transformation.rotation_scale[0][0] * point.x +
+                    transformation.rotation_scale[0][1] * point.y,
+                transformation.rotation_scale[1][0] * point.x +
+                    transformation.rotation_scale[1][1] * point.y) +
+         float2(transformation.translation[0], transformation.translation[1]);
 }
 
-float4 to_device_position_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                          TransformationMatrix transformation,
-                          constant Size_DevicePixels *input_viewport_size) {
-  float2 position =
-      unit_vertex * float2(bounds.size.width, bounds.size.height) +
-      float2(bounds.origin.x, bounds.origin.y);
-
-  // Apply the transformation matrix to the position via matrix multiplication.
-  float2 transformed_position = float2(0, 0);
-  transformed_position[0] = position[0] * transformation.rotation_scale[0][0] + position[1] * transformation.rotation_scale[0][1];
-  transformed_position[1] = position[0] * transformation.rotation_scale[1][0] + position[1] * transformation.rotation_scale[1][1];
-
-  // Add in the translation component of the transformation matrix.
-  transformed_position[0] += transformation.translation[0];
-  transformed_position[1] += transformation.translation[1];
-
-  float2 viewport_size = float2((float)input_viewport_size->width,
-                                (float)input_viewport_size->height);
-  float2 device_position =
-      transformed_position / viewport_size * float2(2., -2.) + float2(-1., 1.);
-  return float4(device_position, 0., 1.);
+// A point in the coordinates under a clip, in the window's.
+float2 to_window(float2 position, ClipId clip_id, constant Clip *clips) {
+  if (clip_id == 0u) {
+    return position;
+  }
+  return transform_point(clips[clip_id].transformation, position);
 }
 
+// A point in the window, in the coordinates under a clip.
+float2 from_window(float2 position, ClipId clip_id, constant Clip *clips) {
+  if (clip_id == 0u) {
+    return position;
+  }
+  return transform_point(clips[clip_id].inverse, position);
+}
+
+// How much a clip, and those it is inside, leave of a point in the window.
+float clip_alpha(float2 position, ClipId clip_id, constant Clip *clips) {
+  float alpha = 1.0;
+  while (clip_id != 0u) {
+    Clip clip = clips[clip_id];
+    float2 point = transform_point(clip.inverse, position);
+    if ((clip.cuts & CLIP_CUTS_TO_BOUNDS) != 0u) {
+      alpha *= saturate(0.5 - quad_sdf(point, clip.bounds, clip.corner_radii));
+    }
+    if ((clip.cuts & CLIP_FADES) != 0u) {
+      float2 from = float2(clip.fade_from.x, clip.fade_from.y);
+      float2 line = float2(clip.fade_to.x, clip.fade_to.y) - from;
+      alpha *= saturate(1.0 - dot(point - from, line) / dot(line, line));
+    }
+    clip_id = clip.outer;
+  }
+  return alpha;
+}
+
+// Multiplies a color by how much its mask leaves of it.
+float4 masked(float4 color, float mask_alpha) {
+  return float4(color.rgb, color.a * mask_alpha);
+}
 
 float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
                         constant Size_DevicePixels *atlas_size) {
@@ -1251,21 +1410,11 @@ ClippedVertex clip_to_mask(float2 unit_vertex, Bounds_ScaledPixels bounds,
   return result;
 }
 
-float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                               Bounds_ScaledPixels clip_bounds, TransformationMatrix transformation) {
-  float2 position =
-      unit_vertex * float2(bounds.size.width, bounds.size.height) +
-      float2(bounds.origin.x, bounds.origin.y);
-  float2 transformed_position = float2(0, 0);
-  transformed_position[0] = position[0] * transformation.rotation_scale[0][0] + position[1] * transformation.rotation_scale[0][1];
-  transformed_position[1] = position[0] * transformation.rotation_scale[1][0] + position[1] * transformation.rotation_scale[1][1];
-  transformed_position[0] += transformation.translation[0];
-  transformed_position[1] += transformation.translation[1];
-
-  return float4(transformed_position.x - clip_bounds.origin.x,
-                clip_bounds.origin.x + clip_bounds.size.width - transformed_position.x,
-                transformed_position.y - clip_bounds.origin.y,
-                clip_bounds.origin.y + clip_bounds.size.height - transformed_position.y);
+float4 distance_from_clip_rect(float2 position, Bounds_ScaledPixels clip_bounds) {
+  return float4(position.x - clip_bounds.origin.x,
+                clip_bounds.origin.x + clip_bounds.size.width - position.x,
+                position.y - clip_bounds.origin.y,
+                clip_bounds.origin.y + clip_bounds.size.height - position.y);
 }
 
 float4 over(float4 below, float4 above) {
