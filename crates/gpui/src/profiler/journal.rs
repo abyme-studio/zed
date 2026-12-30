@@ -166,6 +166,8 @@ pub enum FrameSkipReason {
     InactiveFrameRateLimit,
     /// Thermal throttling deferred drawing.
     ThermalFrameRateLimit,
+    /// The window's frames were held (`Window::hold_frames`).
+    Held,
     /// Low power mode deferred drawing.
     LowPowerFrameRateLimit,
     /// A scene animation's frame rate cap deferred presenting.
@@ -1625,6 +1627,7 @@ mod tests {
             FrameSkipReason::NoRenderNeeded,
             FrameSkipReason::InactiveFrameRateLimit,
             FrameSkipReason::ThermalFrameRateLimit,
+            FrameSkipReason::Held,
         ] {
             let (mut writer, mut collector) = test_journal(ForegroundRunnableCounter::new());
             writer.begin_turn();
