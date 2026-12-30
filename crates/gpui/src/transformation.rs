@@ -143,6 +143,13 @@ impl TransformationMatrix {
         }
     }
 
+    /// How much larger it draws everything, when it scales both axes alike and turns nothing.
+    /// `None` for any other transformation, and for one that does not scale.
+    pub(crate) fn even_scale(&self) -> Option<f32> {
+        let [[x, _], [_, y]] = self.rotation_scale;
+        (self.keeps_upright() && x == y && x > 0. && x != 1.).then_some(x)
+    }
+
     /// Whether what was upright stays so: nothing is turned or slanted.
     pub(crate) fn keeps_upright(&self) -> bool {
         let [[_, xy], [yx, _]] = self.rotation_scale;

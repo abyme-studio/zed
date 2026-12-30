@@ -1199,7 +1199,7 @@ enum InputModality {
 
 /// What painting a glyph needs from the window.
 pub(crate) struct GlyphPaintState {
-    content_mask: ContentMask<ScaledPixels>,
+    place: GlyphPlace,
     resolved_font: Option<(FontId, Pixels)>,
     subpixel_rendering: bool,
     raw_color: Option<Hsla>,
@@ -1207,9 +1207,43 @@ pub(crate) struct GlyphPaintState {
     dilation: u8,
 }
 
+/// Where glyphs are rasterized, how much larger than their font's size, and the mask they are
+/// drawn under.
+///
+/// Inside [`Window::with_transformation`] with an even scale and no rotation, that is where they
+/// are drawn, in the window's coordinates, and as large to within [`glyph_scale`], so zoomed text
+/// is as sharp as text of that size. Under any other transformation, glyphs are transformed with
+/// everything else.
+#[derive(Clone, Copy)]
+struct GlyphPlace {
+    /// Maps the coordinates being painted in to those of `content_mask`, in device pixels.
+    transformation: TransformationMatrix,
+    font_scale: f32,
+    content_mask: ContentMask<ScaledPixels>,
+}
+
+impl GlyphPlace {
+    fn origin(&self, origin: Point<Pixels>, scale_factor: f32) -> Point<ScaledPixels> {
+        let origin = origin.scale(scale_factor);
+        if self.transformation == TransformationMatrix::unit() {
+            return origin;
+        }
+        let placed = self.transformation.apply(origin.map(|value| px(value.0)));
+        placed.map(|value| ScaledPixels(value.0))
+    }
+}
+
+/// The scale glyphs drawn at `scale` are rasterized at: the nearest of sixteen between a scale and
+/// its double, at most 2.2% off. The atlas keeps every size it is given, so a zoom that gave each
+/// frame's own would fill it.
+fn glyph_scale(scale: f32) -> f32 {
+    const STEPS: f32 = 16.;
+    ((scale.log2() * STEPS).round() / STEPS).exp2()
+}
+
 /// The resolved rendering parameters shared by a span of glyphs with one font and color.
 pub(crate) struct PreparedGlyphRun {
-    content_mask: ContentMask<ScaledPixels>,
+    place: GlyphPlace,
     font_id: FontId,
     font_size: Pixels,
     subpixel_rendering: bool,
@@ -4947,10 +4981,6 @@ impl Window {
 
     /// `bounds` and the current content mask in the window's coordinates, for what is drawn
     /// upright: exact for a move and a scale, and each one's bounding box when turned.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "ios", test)),
-        allow(dead_code)
-    )]
     pub(super) fn upright(
         &mut self,
         bounds: Bounds<ScaledPixels>,
@@ -5741,14 +5771,32 @@ impl Window {
 
     /// Captures what painting glyphs needs from the window, so that painting a line computes
     /// it once rather than for every glyph.
-    pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
+    pub(crate) fn glyph_paint_state(&mut self) -> GlyphPaintState {
         GlyphPaintState {
-            content_mask: self.snapped_content_mask(),
+            place: self.glyph_place(),
             resolved_font: None,
             subpixel_rendering: false,
             raw_color: None,
             color: Hsla::default(),
             dilation: 0,
+        }
+    }
+
+    fn glyph_place(&mut self) -> GlyphPlace {
+        let content_mask = self.snapped_content_mask();
+        let clips = &self.rendered_frame.scene.clips;
+        let transformation = clips.transformation(content_mask.clip);
+        match transformation.even_scale() {
+            Some(scale) => GlyphPlace {
+                transformation,
+                font_scale: glyph_scale(scale),
+                content_mask: self.upright(content_mask.bounds).1,
+            },
+            None => GlyphPlace {
+                transformation: TransformationMatrix::unit(),
+                font_scale: 1.,
+                content_mask,
+            },
         }
     }
 
@@ -5759,6 +5807,7 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> PreparedGlyphRun {
+        let font_size = font_size * state.place.font_scale;
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
             state.subpixel_rendering = self.can_use_subpixel_rendering
@@ -5775,7 +5824,7 @@ impl Window {
             state.color = color.opacity(self.element_opacity);
         }
         PreparedGlyphRun {
-            content_mask: state.content_mask,
+            place: state.place,
             font_id,
             font_size,
             subpixel_rendering: state.subpixel_rendering,
@@ -5791,7 +5840,7 @@ impl Window {
         glyph_id: GlyphId,
     ) -> Result<()> {
         let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = state.place.origin(origin, scale_factor);
 
         let quantized_origin = Point::new(
             round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
@@ -5819,7 +5868,7 @@ impl Window {
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
             integer_origin,
-            state.content_mask.bounds,
+            state.place.content_mask.bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
         )? {
@@ -5828,7 +5877,7 @@ impl Window {
                     order: 0,
                     pad: 0,
                     bounds,
-                    content_mask: state.content_mask,
+                    content_mask: state.place.content_mask,
                     color: state.color,
                     tile,
                     transformation: TransformationMatrix::unit(),
@@ -5838,7 +5887,7 @@ impl Window {
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
-                    content_mask: state.content_mask,
+                    content_mask: state.place.content_mask,
                     color: state.color,
                     tile,
                     transformation: TransformationMatrix::unit(),
@@ -5878,12 +5927,12 @@ impl Window {
         font_size: Pixels,
     ) -> Result<()> {
         let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = state.place.origin(origin, scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
-            font_size,
+            font_size: font_size * state.place.font_scale,
             subpixel_variant: Default::default(),
             scale_factor,
             is_emoji: true,
@@ -5894,7 +5943,7 @@ impl Window {
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
             integer_origin,
-            state.content_mask.bounds,
+            state.place.content_mask.bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
         )? {
@@ -5904,7 +5953,7 @@ impl Window {
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
-                content_mask: state.content_mask,
+                content_mask: state.place.content_mask,
                 tile,
                 opacity: self.element_opacity,
             });
@@ -14320,5 +14369,68 @@ mod transformation_tests {
             data: None,
         });
         assert_eq!(pressed.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_zoomed_glyph_is_rasterized_where_and_as_large_as_it_is_drawn(cx: &mut TestAppContext) {
+        type Placed = (Point<Pixels>, f32, bool);
+        struct Glyph(TransformationMatrix, Rc<Cell<Option<Placed>>>);
+        impl Render for Glyph {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (transformation, placed) = (self.0, self.1.clone());
+                crate::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.with_transformation(transformation, |window| {
+                            let place = window.glyph_place();
+                            let device = window.scale_factor();
+                            let origin = place.origin(point(px(10.), px(20.)), device);
+                            let origin = origin.map(|value| px(value.0 / device));
+                            let in_window = place.content_mask.clip == ClipId::NONE;
+                            placed.set(Some((origin, place.font_scale, in_window)));
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+        let mut placed = |transformation| {
+            let placed = Rc::new(Cell::new(None));
+            let window = cx.add_window(|_, _| Glyph(transformation, placed.clone()));
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("draw window");
+            placed.get().expect("the glyph's place")
+        };
+        let moved =
+            TransformationMatrix::unit().translate(point(ScaledPixels(5.), ScaledPixels(6.)));
+        // Moved and doubled: drawn at (25, 46).
+        assert_eq!(
+            placed(moved.scale(size(2., 2.))),
+            (point(px(25.), px(46.)), 2., true)
+        );
+        // Stretched, turned or only moved: transformed with all else.
+        let own = (point(px(10.), px(20.)), 1., false);
+        assert_eq!(placed(moved.scale(size(2., 1.))), own);
+        assert_eq!(placed(moved.rotate(radians(1.))), own);
+        assert_eq!(placed(moved), own);
+    }
+
+    #[test]
+    fn a_changing_scale_rasterizes_glyphs_at_few_sizes() {
+        let mut sizes = Vec::new();
+        for step in 0..=1000 {
+            // From a half to twice, a scale of its own each frame.
+            let scale = 0.5 * 4f32.powf(step as f32 / 1000.);
+            let size = glyph_scale(scale);
+            assert!((size / scale - 1.).abs() < 0.023);
+            if sizes.last() != Some(&size) {
+                sizes.push(size);
+            }
+        }
+        assert_eq!(sizes.len(), 33);
+        assert_eq!(
+            [0.25, 0.5, 1., 2., 4.].map(glyph_scale),
+            [0.25, 0.5, 1., 2., 4.]
+        );
     }
 }
