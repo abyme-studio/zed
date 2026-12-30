@@ -230,6 +230,11 @@ async fn initialize_graphics(
     WgpuContext,
     wgpu::Surface<'static>,
 )> {
+    // Without WebGL2 in the build there is nothing to fall back to.
+    let preference = match preference {
+        WebBackendPreference::Auto if !cfg!(feature = "webgl") => WebBackendPreference::WebGpu,
+        preference => preference,
+    };
     match preference {
         WebBackendPreference::Auto => {
             let webgpu_canvas = WebWindow::prepare_canvas(browser_window)?;
@@ -337,6 +342,7 @@ impl Platform for WebPlatform {
                     window_lifecycle.set(WebWindowLifecycle::Unavailable);
                     log::error!("Failed to initialize browser graphics: {error:#}");
                     show_graphics_unavailable_message(&browser_window, &error);
+                    notify_graphics_unavailable(&browser_window, &error);
                 }
             }
         });
@@ -833,6 +839,19 @@ fn show_graphics_unavailable_message(browser_window: &web_sys::Window, error: &a
         "Failed to initialize browser graphics: {error}"
     )));
     body.append_child(&message).ok();
+}
+
+/// Dispatches `gpui:graphics-unavailable` on the window, its `detail` the error, so that the page
+/// can start another build of the app or show a message of its own.
+fn notify_graphics_unavailable(browser_window: &web_sys::Window, error: &anyhow::Error) {
+    let init = web_sys::CustomEventInit::new();
+    init.set_detail(&format!("{error:#}").into());
+    let dispatched =
+        web_sys::CustomEvent::new_with_event_init_dict("gpui:graphics-unavailable", &init)
+            .and_then(|event| browser_window.dispatch_event(&event));
+    if let Err(error) = dispatched {
+        log::warn!("Failed to announce that graphics are unavailable: {error:?}");
+    }
 }
 
 fn set_body_cursor(browser_window: &web_sys::Window, css_cursor: &str) {

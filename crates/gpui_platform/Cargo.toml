@@ -20,11 +20,13 @@ test = false
 doctest = false
 
 [features]
-default = ["multithreaded", "image"]
+default = ["multithreaded", "image", "webgl"]
 image = ["gpui/image"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]
+# WebGL2 in the browser where WebGPU has no adapter.
+webgl = ["gpui_platform_web/webgl"]
 bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
 font-kit = ["gpui_platform_macos/font-kit"]
 # `current_headless_renderer`: the platform's renderer, drawing into an offscreen texture.

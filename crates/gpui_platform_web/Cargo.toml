@@ -16,8 +16,10 @@ autoexamples = false
 workspace = true
 
 [features]
-default = ["multithreaded"]
+default = ["multithreaded", "webgl"]
 multithreaded = ["dep:wasm_thread"]
+# WebGL2 where WebGPU has no adapter. Without it `WebBackendPreference::Auto` is WebGPU alone.
+webgl = ["gpui_renderer_wgpu/webgl"]
 
 [lib]
 path = "src/gpui_platform_web.rs"
@@ -57,6 +59,8 @@ web-sys = { workspace = true, features = [
     "ClipboardItem",
     "CompositionEvent",
     "CssStyleDeclaration",
+    "CustomEvent",
+    "CustomEventInit",
     "DataTransfer",
     "DataTransferItem",
     "DataTransferItemList",
