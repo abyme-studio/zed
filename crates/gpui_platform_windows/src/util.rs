@@ -98,9 +98,11 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         | CursorStyle::ClosedHand
         | CursorStyle::OpenHand
         | CursorStyle::DragCopy
-        | CursorStyle::ContextualMenu => IDC_ARROW,
+        | CursorStyle::ContextualMenu
+        | CursorStyle::ZoomIn
+        | CursorStyle::ZoomOut => IDC_ARROW,
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => IDC_IBEAM,
-        CursorStyle::Crosshair => IDC_CROSS,
+        CursorStyle::Crosshair | CursorStyle::Cell => IDC_CROSS,
         CursorStyle::PointingHand | CursorStyle::DragLink => IDC_HAND,
         CursorStyle::ResizeLeft
         | CursorStyle::ResizeRight
@@ -110,9 +112,17 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         | CursorStyle::ResizeDown
         | CursorStyle::ResizeUpDown
         | CursorStyle::ResizeRow => IDC_SIZENS,
-        CursorStyle::ResizeUpLeftDownRight => IDC_SIZENWSE,
-        CursorStyle::ResizeUpRightDownLeft => IDC_SIZENESW,
-        CursorStyle::OperationNotAllowed => IDC_NO,
+        CursorStyle::ResizeUpLeftDownRight
+        | CursorStyle::ResizeUpLeft
+        | CursorStyle::ResizeDownRight => IDC_SIZENWSE,
+        CursorStyle::ResizeUpRightDownLeft
+        | CursorStyle::ResizeUpRight
+        | CursorStyle::ResizeDownLeft => IDC_SIZENESW,
+        CursorStyle::OperationNotAllowed | CursorStyle::NoDrop => IDC_NO,
+        CursorStyle::Help => IDC_HELP,
+        CursorStyle::Progress => IDC_APPSTARTING,
+        CursorStyle::Wait => IDC_WAIT,
+        CursorStyle::Move | CursorStyle::AllScroll => IDC_SIZEALL,
     };
     // SAFETY: All names are predefined system cursors. Windows owns the shared handle.
     unsafe { LoadCursorW(None, name) }

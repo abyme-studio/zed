@@ -980,3 +980,17 @@ pub trait Styled: Sized {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_and_no_drop_set_their_own_cursors() {
+        let cursor = |style: StyleRefinement| style.mouse_cursor;
+        let style = StyleRefinement::default;
+        assert_eq!(cursor(style().cursor_move()), Some(CursorStyle::Move));
+        assert_eq!(cursor(style().cursor_no_drop()), Some(CursorStyle::NoDrop));
+        assert_eq!(cursor(style().cursor_help()), Some(CursorStyle::Help));
+    }
+}
