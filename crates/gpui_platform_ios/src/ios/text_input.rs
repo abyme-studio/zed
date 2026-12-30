@@ -124,6 +124,8 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    /// Whether UIKit is being told of a selection GPUI made.
+    telling_selection: Cell<bool>,
     undo_manager: OnceCell<Retained<UndoManager>>,
     /// Whether the text changed since the field took the focus, so that there may be something to
     /// undo.
@@ -259,8 +261,10 @@ define_class!(
                     // GPUI only reports post-edit invalidation. Defer until its
                     // Window borrow is released before UIKit queries the handler.
                     if content_changed { delegate.textWillChange(input); }
+                    let previous = self.ivars().telling_selection.replace(true);
                     delegate.selectionWillChange(input);
                     delegate.selectionDidChange(input);
+                    self.ivars().telling_selection.set(previous);
                     if content_changed { delegate.textDidChange(input); }
                 }
             }
@@ -355,7 +359,12 @@ define_class!(
         #[unsafe(method(setSelectedTextRange:))]
         fn set_selected_text_range(&self, range: Option<&UITextRange>) {
             if let Some(range) = range.and_then(|range| self.validated_range(range)) {
+                let telling = self.ivars().telling_selection.get();
                 self.edit(|handler| {
+                    let selection = handler.selected_text_range(false).map(|selection| selection.range);
+                    if telling && selection.is_some_and(|selection| collapses_to_end(&selection, &range)) {
+                        return;
+                    }
                     if allowed_range(handler, &range) { handler.set_selected_text_range(range); }
                 });
             }
@@ -563,6 +572,7 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            telling_selection: Cell::new(false),
             undo_manager: OnceCell::new(),
             changed: Cell::new(false),
             undone: Cell::new(false),
@@ -750,6 +760,12 @@ fn nonempty_caret_rect(mut rect: CGRect) -> CGRect {
 
 fn contains_range(outer: &Range<usize>, inner: &Range<usize>) -> bool {
     outer.start <= inner.start && inner.start <= inner.end && inner.end <= outer.end
+}
+
+/// Whether `range` is the caret at the end of `selection`. Told of a selection, the keyboard accepts
+/// its pending autocorrection and sets this, which would undo the selection it was told of.
+fn collapses_to_end(selection: &Range<usize>, range: &Range<usize>) -> bool {
+    !selection.is_empty() && range.is_empty() && range.end == selection.end
 }
 
 fn document_range(handler: &mut PlatformInputHandler) -> Option<Range<usize>> {
@@ -1370,6 +1386,14 @@ pub(super) mod tests {
         assert_eq!(handler_queries(), queries_before + 1);
         view.setSelectedTextRange(Some(&fresh_range));
         assert_eq!(handler_queries(), queries_before + 2);
+    }
+
+    #[test]
+    fn only_a_caret_at_the_end_collapses_a_selection() {
+        assert!(collapses_to_end(&(0..5), &(5..5)));
+        assert!(!collapses_to_end(&(0..5), &(0..0)));
+        assert!(!collapses_to_end(&(0..5), &(4..5)));
+        assert!(!collapses_to_end(&(5..5), &(5..5)));
     }
 
     #[test]
