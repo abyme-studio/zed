@@ -502,6 +502,10 @@ const MAX_FLING_VELOCITY: f32 = 8000.;
 /// of its own.)
 const MOMENTUM_STOP_VELOCITY: f32 = 10.;
 
+/// How far a fling must go in the next [`GLIDE_FRAME`] for a person to see it move, in pixels.
+const GLIDE_SEEN: f32 = 1.;
+const GLIDE_FRAME: Duration = Duration::from_nanos(16_666_667);
+
 /// How far back the release-velocity estimate looks. Samples older than this
 /// reflect an earlier part of the gesture, not the speed at release.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
@@ -690,16 +694,9 @@ impl TouchGestureRecognizer {
         let mut recognized = SmallVec::new();
         match event.phase {
             TouchPhase::Started => {
-                let caught_fling = if let Some(momentum) = self.momentum.take() {
-                    recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
-                        momentum.position,
-                        Point::default(),
-                        TouchPhase::Ended,
-                    )));
-                    true
-                } else {
-                    false
-                };
+                let stopped = self.end_glide();
+                let caught_fling = stopped.is_some();
+                recognized.extend(stopped);
                 if let Some(gestures) = self.second_finger(event) {
                     recognized.extend(gestures);
                 } else if matches!(self.state, TouchGestureState::Idle) {
@@ -1201,6 +1198,40 @@ impl TouchGestureRecognizer {
 
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
+    }
+
+    /// The fling in progress: where its scroll steps hit-test, and its next step. `None` when
+    /// there is none, or it creeps on too slowly to be seen.
+    pub(crate) fn seen_glide(&self) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        self.seen_glide_at(Instant::now())
+    }
+
+    fn seen_glide_at(&self, now: Instant) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let momentum = self.momentum.as_ref()?;
+        let physics = self.tuning.scroll_physics;
+        let elapsed = now.duration_since(momentum.started_at);
+        let step = physics.fling_distance(momentum.speed, elapsed + GLIDE_FRAME)
+            - physics.fling_distance(momentum.speed, elapsed);
+        (step >= GLIDE_SEEN).then(|| {
+            (
+                momentum.position,
+                point(
+                    px(momentum.direction.x * step),
+                    px(momentum.direction.y * step),
+                ),
+            )
+        })
+    }
+
+    /// Ends the fling in progress, returning the step that closes its scroll stream. The touch
+    /// that comes next is one of its own, which can be a tap.
+    pub(crate) fn end_glide(&mut self) -> Option<RecognizedTouchGesture> {
+        let momentum = self.momentum.take()?;
+        Some(RecognizedTouchGesture::Scroll(scroll_event(
+            momentum.position,
+            Point::default(),
+            TouchPhase::Ended,
+        )))
     }
 
     /// Advances post-fling momentum by one frame, returning the scroll step
@@ -2005,6 +2036,37 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+    }
+
+    #[test]
+    fn a_glide_is_seen_until_it_creeps() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let start = Instant::now();
+        assert!(recognizer.seen_glide_at(start).is_none());
+        recognizer.momentum = Some(Momentum {
+            position: point(px(10.), px(20.)),
+            direction: point(0., -1.),
+            speed: 2000.,
+            started_at: start,
+            duration: recognizer.tuning.scroll_physics.fling_duration(2000.),
+            emitted_distance: 0.,
+        });
+        let (position, step) = recognizer.seen_glide_at(start).unwrap();
+        assert_eq!(position, point(px(10.), px(20.)));
+        assert!(step.y < px(-20.) && step.x == px(0.), "{step:?}");
+        // Under 60 px a second, though it has most of a second still to go.
+        let creeping = start + Duration::from_millis(1800);
+        assert!(recognizer.seen_glide_at(creeping).is_none());
+        assert!(recognizer.has_momentum());
+
+        assert!(matches!(
+            recognizer.end_glide(),
+            Some(RecognizedTouchGesture::Scroll(ScrollEvent {
+                touch_phase: TouchPhase::Ended,
+                ..
+            }))
+        ));
+        assert!(recognizer.end_glide().is_none());
     }
 
     #[test]
