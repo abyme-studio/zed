@@ -4684,6 +4684,8 @@ impl Window {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
+                    self.text_style_stack
+                        .clone_from(&deferred_draw.text_style_stack);
                     (
                         deferred_draw.parent_node,
                         deferred_draw.current_view,
@@ -4715,6 +4717,7 @@ impl Window {
                 deferred_draw.accessed_entities.extend(accessed_entities);
                 deferred_draw.paint_layouts = paint_layouts;
                 self.element_id_stack.clear();
+                self.text_style_stack.clear();
             } else {
                 let (mut prepaint_layouts, mut paint_layouts) = {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
