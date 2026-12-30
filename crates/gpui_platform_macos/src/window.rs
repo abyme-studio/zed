@@ -2869,6 +2869,15 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     }
 }
 
+/// Whether `view` is the one its window gives the keys to.
+unsafe fn is_first_responder(view: &AnyObject) -> bool {
+    unsafe {
+        let window: *mut AnyObject = msg_send![view, window];
+        let first_responder: *mut AnyObject = msg_send![window, firstResponder];
+        ptr::eq(first_responder, view)
+    }
+}
+
 unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
     unsafe {
         let raw = *object
@@ -3337,6 +3346,13 @@ extern "C" fn handle_key_event(
             }
 
             drop(lock);
+
+            // AppKit asks every view in the window to perform a key equivalent, arrow keys among
+            // them. One that another view has the keys for is a binding here or nothing: this
+            // view's input context would write it as text into that other view's.
+            if !unsafe { is_first_responder(this) } {
+                return run_callback(PlatformInput::KeyDown(key_down_event));
+            }
 
             let is_composing =
                 with_input_handler(this, |input_handler| input_handler.marked_text_range())
