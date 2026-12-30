@@ -6,7 +6,11 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -219,6 +223,61 @@ impl FrameDemand {
     }
 }
 
+/// Whether a running link ticks. It may stand still though nothing paused it:
+/// in a virtual machine on Apple silicon for up to a minute, until the pointer
+/// moves (zed-industries/gpui#222), and when its display was replaced. As every
+/// frame waits for a tick, the window would keep an old picture for as long.
+#[derive(Default)]
+struct TickWatch {
+    /// Whether somebody looks, which they do for as long as the link runs.
+    armed: Cell<bool>,
+    ticked: Cell<bool>,
+    /// Looks in a row with no tick before them.
+    missed: Cell<u32>,
+}
+
+impl TickWatch {
+    /// Longer than a tick takes at any refresh rate.
+    const LATE: Duration = Duration::from_millis(250);
+    /// Between two frames drawn with no tick.
+    const PACE: Duration = Duration::from_millis(16);
+
+    fn tick(&self) {
+        self.ticked.set(true);
+        self.missed.set(0);
+    }
+
+    fn pause(&self) -> Duration {
+        match self.missed.get() {
+            0 | 1 => Self::LATE,
+            _ => Self::PACE,
+        }
+    }
+
+    fn look(&self) -> Ticks {
+        if self.ticked.replace(false) {
+            return Ticks::Come;
+        }
+        self.missed.set(self.missed.get().saturating_add(1));
+        match self.missed.get() {
+            // The main thread may have been busy, with a tick waiting for it too.
+            1 => Ticks::Come,
+            2 => Ticks::Stopped,
+            _ => Ticks::Missing,
+        }
+    }
+}
+
+/// What a look at a running link found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ticks {
+    Come,
+    /// None came for a while, seen for the first time since one did.
+    Stopped,
+    /// None has come since.
+    Missing,
+}
+
 /// Demand-driven `CADisplayLink` frame state shared with GPUI's frame waker so
 /// that waking a paused link does not need to acquire a platform window lock.
 ///
@@ -227,23 +286,82 @@ impl FrameDemand {
 pub struct DisplayLinkFrames {
     link: DisplayLink,
     demand: FrameDemand,
+    watch: Rc<TickWatch>,
+    on_run: Box<dyn Fn()>,
 }
 
 impl DisplayLinkFrames {
+    /// `on_run` is called when the link begins to run and nobody watches it: the
+    /// owner then runs [`Self::stand_in`]. It may hold its lock meanwhile.
     pub fn new(
         main_thread: MainThreadMarker,
         create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
         callback: impl Fn() + 'static,
+        on_run: impl Fn() + 'static,
     ) -> Self {
+        let watch = Rc::new(TickWatch::default());
         Self {
-            link: DisplayLink::new_paused(main_thread, create, callback),
+            link: DisplayLink::new_paused(main_thread, create, {
+                let watch = watch.clone();
+                move || {
+                    watch.tick();
+                    callback();
+                }
+            }),
             demand: FrameDemand::default(),
+            watch,
+            on_run: Box::new(on_run),
         }
     }
 
     pub fn resume(&self) {
         self.demand.active.set(true);
+        self.run();
+    }
+
+    fn run(&self) {
         self.link.set_paused(false);
+        if !self.watch.armed.replace(true) {
+            self.watch.ticked.set(false);
+            (self.on_run)();
+        }
+    }
+
+    /// Watches the link for as long as it runs, and calls `draw` in its place
+    /// while no tick comes, with `stopped` before the first of them. It ends, and
+    /// `timer` with it, once the link is paused: when a frame was drawn that
+    /// nobody followed with another, or the owner stopped it.
+    pub async fn stand_in<T: Future>(
+        frames: impl Fn() -> Option<Rc<Self>>,
+        timer: impl Fn(Duration) -> T,
+        stopped: impl Fn(&Self),
+        draw: impl Fn(),
+    ) {
+        // The owner may go during a wait, so nothing of it is held over one.
+        while let Some(pause) = frames().map(|frames| frames.watch.pause()) {
+            timer(pause).await;
+            let Some(frames) = frames() else {
+                return;
+            };
+            match frames.look() {
+                None => return,
+                Some(Ticks::Come) => {}
+                Some(Ticks::Stopped) => {
+                    stopped(&frames);
+                    draw();
+                }
+                Some(Ticks::Missing) => draw(),
+            }
+        }
+    }
+
+    /// `None` once the link is not to tick, so nobody watches it any more.
+    fn look(&self) -> Option<Ticks> {
+        if !self.demand.active.get() || self.link.is_paused() {
+            self.watch.armed.set(false);
+            return None;
+        }
+        Some(self.watch.look())
     }
 
     pub fn stop(&self) {
@@ -265,7 +383,7 @@ impl DisplayLinkFrames {
 
     pub fn wake(&self) {
         if self.demand.wake() {
-            self.link.set_paused(false);
+            self.run();
         }
     }
 
@@ -352,6 +470,36 @@ mod tests {
             demand.should_pause_after_frame(),
             "an idle tick pauses the link"
         );
+    }
+
+    #[test]
+    fn a_link_that_stands_still_is_seen_and_said_once() {
+        let watch = TickWatch::default();
+        watch.tick();
+        assert_eq!(watch.look(), Ticks::Come);
+        assert_eq!(watch.pause(), TickWatch::LATE);
+
+        assert_eq!(
+            watch.look(),
+            Ticks::Come,
+            "a busy main thread gets a second look"
+        );
+        assert_eq!(watch.pause(), TickWatch::LATE);
+        assert_eq!(watch.look(), Ticks::Stopped);
+        assert_eq!(watch.pause(), TickWatch::PACE);
+        assert_eq!(watch.look(), Ticks::Missing);
+        assert_eq!(watch.look(), Ticks::Missing);
+        assert_eq!(
+            watch.pause(),
+            TickWatch::PACE,
+            "it is drawn as smoothly without it"
+        );
+
+        watch.tick();
+        assert_eq!(watch.look(), Ticks::Come);
+        assert_eq!(watch.pause(), TickWatch::LATE);
+        assert_eq!(watch.look(), Ticks::Come);
+        assert_eq!(watch.look(), Ticks::Stopped, "and said again the next time");
     }
 
     #[test]
