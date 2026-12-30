@@ -3285,13 +3285,17 @@ fn should_send_key_to_ime_first(
     is_composing: bool,
     prefers_ime: impl FnOnce(Option<&Keystroke>) -> bool,
 ) -> bool {
+    let modifiers = keystroke.modifiers;
+    if modifiers.platform {
+        // The IME can consume shortcuts like Cmd+` on dead-key layouts. While composing, the
+        // Japanese one drops them and the Chinese one types their letter, where AppKit's own
+        // text view has the menu hear them first.
+        return false;
+    }
     if is_composing {
         return true;
     }
-
-    let modifiers = keystroke.modifiers;
-    if modifiers.control || modifiers.function || modifiers.platform {
-        // The IME can consume shortcuts like Cmd+` on dead-key layouts.
+    if modifiers.control || modifiers.function {
         return false;
     }
 
@@ -4894,6 +4898,8 @@ mod tests {
             ("l", Some("l"), false, Some(false), false),
             ("left", None, false, None, true),
             ("cmd-l", None, false, None, false),
+            ("cmd-l", None, true, None, false),
+            ("ctrl-l", None, true, None, true),
         ] {
             let mut keystroke = Keystroke::parse(key).expect("valid key");
             keystroke.key_char = character.map(str::to_owned);
