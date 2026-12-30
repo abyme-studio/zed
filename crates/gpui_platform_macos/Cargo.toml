@@ -33,6 +33,11 @@ name = "key_equivalent"
 path = "tests/key_equivalent.rs"
 harness = false
 
+[[test]]
+name = "focused_element"
+path = "tests/focused_element.rs"
+harness = false
+
 [features]
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_metal/bench-support"]
