@@ -914,6 +914,7 @@ impl WindowTextSystem {
                 && last_run.underline == run.underline
                 && last_run.strikethrough == run.strikethrough
                 && last_run.background_color == run.background_color
+                && last_run.font_size == run.font_size
             {
                 last_run.len += run.len as u32;
                 continue;
@@ -924,6 +925,7 @@ impl WindowTextSystem {
                 background_color: run.background_color,
                 underline: run.underline,
                 strikethrough: run.strikethrough,
+                font_size: run.font_size,
             });
         }
 
@@ -977,6 +979,7 @@ impl WindowTextSystem {
                     && last_run.underline == run.underline
                     && last_run.strikethrough == run.strikethrough
                     && last_run.background_color == run.background_color
+                    && last_run.font_size == run.font_size
                 {
                     last_run.len += run_len_within_line as u32;
                     false
@@ -987,6 +990,7 @@ impl WindowTextSystem {
                         background_color: run.background_color,
                         underline: run.underline,
                         strikethrough: run.strikethrough,
+                        font_size: run.font_size,
                     });
                     true
                 };
@@ -1362,6 +1366,9 @@ pub struct TextRun {
     pub strikethrough: Option<StrikethroughStyle>,
     /// Extra space after each character (if any)
     pub letter_spacing: Option<Pixels>,
+    /// The size of the run's letters, where it is not the text's own. They stand on
+    /// the line's one baseline.
+    pub font_size: Option<Pixels>,
 }
 
 #[cfg(all(target_os = "macos", test))]

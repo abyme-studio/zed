@@ -36,6 +36,9 @@ pub struct DecorationRun {
 
     /// The strikethrough style for this run
     pub strikethrough: Option<StrikethroughStyle>,
+
+    /// The size of this run's letters, where it is not the line's
+    pub font_size: Option<Pixels>,
 }
 
 /// A line of text that has been shaped and decorated.
@@ -200,6 +203,7 @@ impl ShapedLine {
                     background_color: decoration.background_color,
                     underline: decoration.underline,
                     strikethrough: decoration.strikethrough,
+                    font_size: decoration.font_size,
                 });
                 right_decorations.push(DecorationRun {
                     len: right_len,
@@ -207,6 +211,7 @@ impl ShapedLine {
                     background_color: decoration.background_color,
                     underline: decoration.underline,
                     strikethrough: decoration.strikethrough,
+                    font_size: decoration.font_size,
                 });
             }
 
@@ -333,6 +338,7 @@ impl<'a> ShapedLineCursor<'a> {
                     background_color: decoration.background_color,
                     underline: decoration.underline,
                     strikethrough: decoration.strikethrough,
+                    font_size: decoration.font_size,
                 });
             }
             if end <= byte_index as u32 {
@@ -555,6 +561,7 @@ fn paint_line(
             let row_y = placed.origin.y;
             let mut active = 0..0;
             let mut color = black();
+            let mut font_size = layout.font_size;
             let mut current_underline: Option<(Pixels, UnderlineStyle, Range<usize>)> = None;
             let mut current_strikethrough: Option<(Pixels, StrikethroughStyle)> = None;
             let underline_y = row_y + underline_y_offset;
@@ -612,8 +619,10 @@ fn paint_line(
                             }
 
                             color = style_run.color;
+                            font_size = style_run.font_size.unwrap_or(layout.font_size);
                         } else {
                             color = black();
+                            font_size = layout.font_size;
                             finished_underline = current_underline.take();
                             finished_strikethrough = current_strikethrough.take();
                         }
@@ -646,12 +655,7 @@ fn paint_line(
                         .map_or(glyphs.len(), |i| i + 1);
                     let (span, rest) = glyphs.split_at(count);
                     glyphs = rest;
-                    let run = window.prepare_glyph_run(
-                        &mut glyph_state,
-                        font_id,
-                        layout.font_size,
-                        color,
-                    );
+                    let run = window.prepare_glyph_run(&mut glyph_state, font_id, font_size, color);
                     for glyph in span {
                         let origin = point(
                             placed.glyph_x(glyph),
@@ -663,7 +667,7 @@ fn paint_line(
                                 origin,
                                 font_id,
                                 glyph.id,
-                                layout.font_size,
+                                font_size,
                             )?;
                         } else {
                             window.paint_glyph_with_state(&run, origin, glyph.id)?;
@@ -850,6 +854,7 @@ mod tests {
                 background_color: None,
                 underline: Some(first_style),
                 strikethrough: None,
+                font_size: None,
             };
             let line = underline_test_line(
                 "aébcde",
@@ -999,6 +1004,7 @@ mod tests {
                 background_color: None,
                 underline: Some(first_style),
                 strikethrough: None,
+                font_size: None,
             };
             let line = underline_test_line(
                 "ab",
@@ -1075,6 +1081,7 @@ mod tests {
                         background_color: None,
                         underline: Some(style),
                         strikethrough: None,
+                        font_size: None,
                     }],
                     zero_advance,
                     window,
@@ -1146,6 +1153,7 @@ mod tests {
                     background_color: None,
                     underline: Some(UnderlineStyle::default()),
                     strikethrough: None,
+                    font_size: None,
                 }],
                 false,
                 window,
@@ -1198,6 +1206,7 @@ mod tests {
                         background_color: Some(black()),
                         underline: Some(underline),
                         strikethrough: Some(strikethrough),
+                        font_size: None,
                     }],
                     false,
                     window,
@@ -1281,6 +1290,7 @@ mod tests {
                         background_color: Some(black()),
                         underline: Some(UnderlineStyle::default()),
                         strikethrough: None,
+                        font_size: None,
                     },
                     DecorationRun {
                         len: 2,
@@ -1288,6 +1298,7 @@ mod tests {
                         background_color: None,
                         underline: None,
                         strikethrough: None,
+                        font_size: None,
                     },
                 ],
             );
@@ -1500,6 +1511,7 @@ mod tests {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    font_size: None,
                 },
                 DecorationRun {
                     len: 3,
@@ -1507,6 +1519,7 @@ mod tests {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    font_size: None,
                 },
                 DecorationRun {
                     len: 1,
@@ -1514,6 +1527,7 @@ mod tests {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    font_size: None,
                 },
             ],
         );
@@ -1637,6 +1651,7 @@ mod tests {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                font_size: None,
             };
             let underlined = DecorationRun {
                 len: 1,
@@ -1727,6 +1742,7 @@ mod tests {
                             thickness: px(1.),
                             color: Some(color),
                         }),
+                        font_size: None,
                     },
                 }
             },
@@ -1956,6 +1972,7 @@ mod tests {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                font_size: None,
             };
             let bounds = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(30.)));
             window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
@@ -2210,6 +2227,7 @@ mod tests {
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+                font_size: None,
             }],
         );
         let mut cursor = line.cursor();
@@ -2233,6 +2251,7 @@ mod tests {
                 background_color: Some(black()),
                 underline: None,
                 strikethrough: None,
+                font_size: None,
             })
             .collect();
         let line = make_shaped_line(

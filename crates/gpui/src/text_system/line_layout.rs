@@ -1395,9 +1395,7 @@ impl LineLayoutCache {
         }
         let (key, line) = previous_frame.lines.remove_entry(key).unwrap_or_else(|| {
             let text = SharedString::from(text);
-            let mut layout = self
-                .platform_text_system
-                .layout_line(&text, font_size, runs);
+            let mut layout = adjustments.shape(&*self.platform_text_system, &text, font_size, runs);
             adjustments.apply_letter_spacing(&mut layout);
 
             if let Some(force_width) = force_width {
@@ -1488,6 +1486,8 @@ pub(super) struct LineAdjustments {
 struct LetterRun {
     len: usize,
     spacing: Pixels,
+    /// Where it is not the line's.
+    font_size: Option<Pixels>,
 }
 
 impl LineAdjustments {
@@ -1502,6 +1502,7 @@ impl LineAdjustments {
         let next = LetterRun {
             len,
             spacing: run.letter_spacing.unwrap_or_default(),
+            font_size: run.font_size,
         };
         match self.letters.last_mut() {
             Some(last) if last.is_like(&next) => {
@@ -1517,6 +1518,76 @@ impl LineAdjustments {
                 false
             }
         }
+    }
+
+    /// Has the platform shape `text`. It shapes a line at one size, so the text is shaped apart
+    /// where its letters change theirs, as fonts are, and joined on one baseline.
+    fn shape(
+        &self,
+        platform_text_system: &dyn PlatformTextSystem,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+    ) -> LineLayout {
+        if self.letters.iter().all(|run| run.font_size.is_none()) {
+            return platform_text_system.layout_line(text, font_size, runs);
+        }
+
+        let mut parts: SmallVec<[(Range<usize>, Pixels); 4]> = SmallVec::new();
+        for run in &self.letters {
+            let size = run.font_size.unwrap_or(font_size);
+            match parts.last_mut() {
+                Some((range, last_size)) if *last_size == size => range.end += run.len,
+                _ => {
+                    let start = parts.last().map_or(0, |(range, _)| range.end);
+                    parts.push((start..start + run.len, size));
+                }
+            }
+        }
+        if !text.is_ascii() {
+            // Right to left text may put a later part before an earlier one: the whole line,
+            // shaped at one size, says in which order they stand.
+            let whole = platform_text_system.layout_line(text, font_size, runs);
+            if !whole.is_byte_ordered() {
+                let first_x = |range: &Range<usize>| {
+                    whole
+                        .runs
+                        .iter()
+                        .flat_map(|run| &run.glyphs)
+                        .filter(|glyph| range.contains(&glyph.index))
+                        .map(|glyph| glyph.position.x)
+                        .min()
+                };
+                parts.sort_by_cached_key(|(range, _)| first_x(range));
+            }
+        }
+
+        let mut line = LineLayout {
+            font_size,
+            len: text.len(),
+            ..Default::default()
+        };
+        for (range, size) in parts {
+            let mut start = 0;
+            let runs = runs
+                .iter()
+                .filter_map(|run| {
+                    let end = start + run.len;
+                    let len = end.min(range.end).saturating_sub(start.max(range.start));
+                    start = end;
+                    (len > 0).then_some(FontRun { len, ..*run })
+                })
+                .collect::<SmallVec<[_; 4]>>();
+            let mut part = platform_text_system.layout_line(&text[range.clone()], size, &runs);
+            for run in &mut part.runs {
+                run.glyphs.translate(range.start, line.width);
+            }
+            line.runs.append(&mut part.runs);
+            line.width += part.width;
+            line.ascent = line.ascent.max(part.ascent);
+            line.descent = line.descent.max(part.descent);
+        }
+        line
     }
 
     // Letter spacing adds its space after each character, as CSS `letter-spacing` does,
@@ -1559,8 +1630,12 @@ impl LineAdjustments {
 
 impl LetterRun {
     fn is_like(&self, other: &Self) -> bool {
-        let Self { len: _, spacing } = self;
-        *spacing == other.spacing
+        let Self {
+            len: _,
+            spacing,
+            font_size,
+        } = self;
+        *spacing == other.spacing && *font_size == other.font_size
     }
 }
 
@@ -2731,5 +2806,35 @@ mod tests {
             .map(|(ix, x)| x + px(3.) * ix)
             .collect_vec();
         assert_eq!(glyph_xs(&wide), moved);
+    }
+
+    #[test]
+    fn a_run_of_its_own_letter_size_is_shaped_at_it_and_stands_after_the_text_before() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let run = |len, font_size| TextRun {
+            len,
+            font_size,
+            ..Default::default()
+        };
+        let shape = |runs: &[TextRun]| text_system.shape_line("aaaa".into(), px(10.), runs, None);
+        let plain = shape(&[run(4, None)]);
+        let sized = shape(&[run(1, None), run(2, Some(px(5.))), run(1, None)]);
+
+        let step = plain.width() / 4.;
+        assert_eq!(
+            glyph_xs(&sized),
+            [0., 1., 1.5, 2.].map(|steps| step * steps)
+        );
+        assert_eq!(sized.width(), step * 3.);
+        assert_eq!((sized.ascent, sized.descent), (plain.ascent, plain.descent));
+        let sizes = sized
+            .decoration_runs
+            .iter()
+            .map(|run| (run.len, run.font_size));
+        assert_eq!(
+            sizes.collect_vec(),
+            [(1, None), (2, Some(px(5.))), (1, None)]
+        );
     }
 }
