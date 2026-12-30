@@ -3,14 +3,17 @@
 use std::time::Duration;
 
 use gpui::{
-    BackGestureEvent, BackGesturePhase, Instant, Modifiers, PenTilt, Pixels, Point, PointerInfo,
-    PointerKind, ScrollDelta, ScrollEvent, ScrollSource, TouchId, TouchPhase, TouchSample, px,
+    BackGestureEvent, BackGesturePhase, Instant, Modifiers, MouseExitEvent, MouseMoveEvent,
+    PenTilt, Pixels, PlatformInput, Point, PointerInfo, PointerKind, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchId, TouchPhase, TouchSample, px,
 };
+use objc2::sel;
 use objc2_core_foundation::CGPoint;
-use objc2_foundation::NSProcessInfo;
+use objc2_foundation::{NSObjectProtocol, NSProcessInfo};
 use objc2_ui_kit::{
-    UIEvent, UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
-    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
+    UIEvent, UIGestureRecognizerState, UIHoverGestureRecognizer, UIKeyModifierFlags,
+    UIPanGestureRecognizer, UIRectEdge, UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase,
+    UITouchType, UIView,
 };
 
 /// A release faster than this, in points per second toward going back, commits
@@ -192,4 +195,97 @@ pub(super) fn touch_force(touch: &UITouch) -> Option<f32> {
         return None;
     }
     Some((touch.force() / maximum_force).clamp(0.0, 1.0) as f32)
+}
+
+/// The pointer behind a hover: a Pencil above the glass, where the iPad senses one, or a trackpad's
+/// or mouse's pointer.
+pub(super) fn hover_pointer(recognizer: &UIHoverGestureRecognizer, view: &UIView) -> PointerInfo {
+    // iPadOS 16.1 has the height above the glass, which only a Pencil's hover has, and 16.4 the
+    // angles.
+    if !recognizer.respondsToSelector(sel!(zOffset)) || recognizer.zOffset() <= 0. {
+        return PointerInfo {
+            kind: PointerKind::Mouse,
+            ..Default::default()
+        };
+    }
+    let tilt = recognizer
+        .respondsToSelector(sel!(altitudeAngle))
+        .then(|| PenTilt {
+            altitude: recognizer.altitudeAngle() as f32,
+            azimuth: recognizer.azimuthAngleInView(Some(view)) as f32,
+        });
+    PointerInfo {
+        kind: PointerKind::Pen,
+        tilt,
+        ..Default::default()
+    }
+}
+
+/// Converts one step of a hover: a mouse move with no button while it lasts, and a mouse exit once
+/// it leaves the view. Returns `None` for states that carry no hover.
+pub(super) fn hover_input(
+    state: UIGestureRecognizerState,
+    position: Point<Pixels>,
+    modifiers: Modifiers,
+) -> Option<PlatformInput> {
+    match state {
+        UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => {
+            Some(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }))
+        }
+        UIGestureRecognizerState::Ended
+        | UIGestureRecognizerState::Cancelled
+        | UIGestureRecognizerState::Failed => Some(PlatformInput::MouseExited(MouseExitEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        })),
+        _ => None,
+    }
+}
+
+/// The modifier keys held while a hover moves.
+pub(super) fn hover_modifiers(recognizer: &UIHoverGestureRecognizer) -> Modifiers {
+    modifiers(recognizer.modifierFlags())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hover_moves_with_no_button_and_exits_when_it_ends() {
+        let position = Point::new(px(40.), px(120.));
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        for state in [
+            UIGestureRecognizerState::Began,
+            UIGestureRecognizerState::Changed,
+        ] {
+            let Some(PlatformInput::MouseMove(event)) = hover_input(state, position, shift) else {
+                panic!("{state:?} is a move");
+            };
+            assert_eq!(event.position, position);
+            assert_eq!(event.pressed_button, None);
+            assert_eq!(event.modifiers, shift);
+        }
+        for state in [
+            UIGestureRecognizerState::Ended,
+            UIGestureRecognizerState::Cancelled,
+            UIGestureRecognizerState::Failed,
+        ] {
+            let Some(PlatformInput::MouseExited(event)) = hover_input(state, position, shift)
+            else {
+                panic!("{state:?} is an exit");
+            };
+            assert_eq!(event.position, position);
+            assert_eq!(event.pressed_button, None);
+        }
+        assert!(hover_input(UIGestureRecognizerState::Possible, position, shift).is_none());
+    }
 }
