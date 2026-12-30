@@ -84,8 +84,9 @@ use crate::{
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    PlatformInput, Point, PointerInfo, Priority, RenderGlyphParams, RenderImageParams,
+    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window,
+    point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1423,6 +1424,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;
     fn is_hovered(&self) -> bool;
+    /// The pointer behind the last pointer input, where the platform reports
+    /// more than the event types carry ([`PointerInfo`]).
+    fn pointer(&self) -> Option<PointerInfo> {
+        None
+    }
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn get_title(&self) -> String {

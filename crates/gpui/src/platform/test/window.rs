@@ -28,6 +28,7 @@ pub(super) struct TestWindowState {
     edited: bool,
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     document_path: Option<std::path::PathBuf>,
+    pointer: Option<crate::PointerInfo>,
     previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
     sprite_atlas: Rc<dyn PlatformAtlas>,
@@ -123,6 +124,12 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    /// Sets the pointer this window reports behind its input.
+    #[cfg(test)]
+    pub(crate) fn set_pointer(&self, pointer: crate::PointerInfo) {
+        self.0.lock().pointer = Some(pointer);
+    }
+
     pub(super) fn from_state(state: Rc<Mutex<TestWindowState>>) -> Self {
         Self(state, None)
     }
@@ -168,6 +175,7 @@ impl TestWindow {
             edited: false,
             #[cfg(any(target_os = "macos", test, feature = "test-support"))]
             document_path: None,
+            pointer: None,
             previewed_file: None,
             should_close_handler: None,
             close_callback: None,
@@ -502,6 +510,10 @@ impl PlatformWindow for TestWindow {
 
     fn visibility(&self) -> WindowVisibility {
         self.0.lock().visibility
+    }
+
+    fn pointer(&self) -> Option<crate::PointerInfo> {
+        self.0.lock().pointer
     }
 
     fn is_hovered(&self) -> bool {

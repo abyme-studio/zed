@@ -3971,6 +3971,12 @@ impl Window {
         self.mouse_position
     }
 
+    /// The pointer behind the last pointer input: its kind, id, contact size
+    /// and pressure, where the platform reports them; none where it does not.
+    pub fn pointer(&self) -> Option<crate::PointerInfo> {
+        self.platform_window.pointer()
+    }
+
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
     /// events will be routed to listeners that check this hitbox's `is_hovered` status,
     /// regardless of actual hit testing. This enables drag operations that continue
@@ -11545,6 +11551,24 @@ mod tests {
             .unwrap();
         cx.run_frame();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_listener_reads_the_pointer_behind_its_event(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::Empty);
+        let pen = crate::PointerInfo {
+            kind: crate::PointerKind::Pen,
+            id: 7,
+            pressure: Some(0.25),
+            ..Default::default()
+        };
+        window
+            .update(cx, |_, window, _| assert_eq!(window.pointer(), None))
+            .unwrap();
+        cx.platform().expect_window(window.into()).set_pointer(pen);
+        window
+            .update(cx, |_, window, _| assert_eq!(window.pointer(), Some(pen)))
+            .unwrap();
     }
 
     #[gpui::test]
