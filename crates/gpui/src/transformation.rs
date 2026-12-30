@@ -103,6 +103,31 @@ impl TransformationMatrix {
         }
     }
 
+    /// The transformation that undoes this one, or `None` when this one flattens the plane to a
+    /// line or a point, as a scale of zero does.
+    pub fn inverse(&self) -> Option<Self> {
+        if *self == Self::unit() {
+            return Some(*self);
+        }
+        let [[a, b], [c, d]] = self.rotation_scale;
+        let determinant = a * d - b * c;
+        if determinant.abs() <= f32::EPSILON || !determinant.is_finite() {
+            return None;
+        }
+        let rotation_scale = [
+            [d / determinant, -b / determinant],
+            [-c / determinant, a / determinant],
+        ];
+        let [x, y] = self.translation;
+        Some(Self {
+            rotation_scale,
+            translation: [
+                -(rotation_scale[0][0] * x + rotation_scale[0][1] * y),
+                -(rotation_scale[1][0] * x + rotation_scale[1][1] * y),
+            ],
+        })
+    }
+
     /// The smallest bounds that contain `bounds` once it is transformed.
     pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {

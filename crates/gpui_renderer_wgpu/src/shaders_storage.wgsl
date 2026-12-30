@@ -11,6 +11,12 @@
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
 @group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 
+@group(0) @binding(2) var<storage, read> b_clips: array<Clip>;
+
+fn load_clip(clip_id: u32) -> Clip {
+    return b_clips[clip_id];
+}
+
 fn load_quad(instance_id: u32) -> Quad {
     return b_quads[instance_id];
 }

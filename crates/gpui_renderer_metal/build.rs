@@ -245,6 +245,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "Pixels".into(),
         "Hsla".into(),
         "ContentMask".into(),
+        "ClipId".into(),
         "Uniforms".into(),
         "AtlasTile".into(),
         "GlobalInputIndex".into(),

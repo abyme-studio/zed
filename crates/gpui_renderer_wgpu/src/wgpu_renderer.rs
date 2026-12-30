@@ -67,7 +67,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    clip_base: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -161,6 +161,8 @@ struct InstanceAllocation {
 }
 
 struct InstanceBindings {
+    globals: wgpu::BindGroup,
+    clips: InstanceAllocation,
     quads: InstanceBinding,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
@@ -202,7 +204,6 @@ struct WgpuResources {
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     globals_buffer: wgpu::Buffer,
-    globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
 }
 
@@ -581,6 +582,25 @@ impl WgpuRendererCore {
         device: &wgpu::Device,
         uses_texture_instance_data: bool,
     ) -> WgpuBindGroupLayouts {
+        let instance_data_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: if uses_texture_instance_data {
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            } else {
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                }
+            },
+            count: None,
+        };
+
         let globals =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("globals_layout"),
@@ -609,27 +629,13 @@ impl WgpuRendererCore {
                         },
                         count: None,
                     },
+                    // The clips that every primitive's content mask may name.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        ..instance_data_entry
+                    },
                 ],
             });
-
-        let instance_data_entry = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: if uses_texture_instance_data {
-                wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                }
-            } else {
-                wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                }
-            },
-            count: None,
-        };
 
         let instances = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("instances_layout"),
@@ -1345,28 +1351,6 @@ impl WgpuRendererCore {
                 device.limits().min_storage_buffer_offset_alignment as u64,
             )
         };
-        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals_bind_group"),
-            layout: &bind_group_layouts.globals,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: 0,
-                        size: NonZeroU64::new(globals_size),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: gamma_offset,
-                        size: NonZeroU64::new(gamma_size),
-                    }),
-                },
-            ],
-        });
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
         Self {
@@ -1378,7 +1362,6 @@ impl WgpuRendererCore {
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
                 globals_buffer,
-                globals_bind_group,
                 instance_data,
             },
             atlas,
@@ -1498,7 +1481,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            clip_base: instance_bindings.clips.first_instance,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1552,7 +1535,7 @@ impl WgpuRendererCore {
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
             }
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+            pass.set_bind_group(0, &instance_bindings.globals, &[]);
 
             self.draw_instances(
                 &instance_bindings.quads,
@@ -1709,12 +1692,13 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        let quads =
+            self.write_instance_binding("quads_bind_group", instance_offset, &scene.quads)?;
+        let clips = self.write_instance_data(instance_offset, scene.clips())?;
         Ok(InstanceBindings {
-            quads: self.write_instance_binding(
-                "quads_bind_group",
-                instance_offset,
-                &scene.quads,
-            )?,
+            globals: self.globals_bind_group(&clips),
+            clips,
+            quads,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -1958,6 +1942,38 @@ impl WgpuRendererCore {
             }),
             InstanceData::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
         }
+    }
+
+    /// Binds the globals together with the frame's clips.
+    fn globals_bind_group(&self, clips: &InstanceAllocation) -> wgpu::BindGroup {
+        let resources = self.resources();
+        let uniform = |offset, size| {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &resources.globals_buffer,
+                offset,
+                size: NonZeroU64::new(size as u64),
+            })
+        };
+        resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("globals_bind_group"),
+                layout: &resources.bind_group_layouts.globals,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform(0, std::mem::size_of::<GlobalParams>()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform(self.gamma_offset, std::mem::size_of::<GammaParams>()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.instance_binding_resource(clips),
+                    },
+                ],
+            })
     }
 
     fn write_instance_binding<T>(
@@ -2993,7 +3009,10 @@ mod tests {
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
@@ -3027,6 +3046,7 @@ mod tests {
                 origin: gpui::point(gpui::px(0.), gpui::px(0.)),
                 size: gpui::size(gpui::px(32.), gpui::px(32.)),
             },
+            ..Default::default()
         };
         let mut path_scene = Scene::default();
         path_scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
@@ -3129,15 +3149,16 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 44 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 32 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<PathPaint>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<Underline>(), 20 * 4);
+        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<gpui::Clip>(), 28 * 4);
     }
 
     #[test]
@@ -3166,6 +3187,7 @@ mod tests {
                         height: 8.0.into(),
                     },
                 },
+                ..Default::default()
             },
             background: linear_gradient(
                 11.0,
@@ -3224,6 +3246,10 @@ mod tests {
                 6.0_f32.to_bits(),
                 7.0_f32.to_bits(),
                 8.0_f32.to_bits(),
+                0, // The mask's clip, and its padding.
+                0,
+                0,
+                0,
                 1,
                 1,
                 0,

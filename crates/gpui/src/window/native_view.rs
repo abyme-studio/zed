@@ -292,7 +292,7 @@ impl Window {
     /// The native view that a mouse event at this position reaches, which is
     /// the one whose hitbox is hovered there, as [`Hitbox::is_hovered`] has it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
-        let hit_test = self.rendered_frame.hit_test(position);
+        let hit_test = self.rendered_frame.hit_test(position, self.scale_factor);
         let hovered = hit_test.ids.get(..hit_test.hover_hitbox_count)?;
         self.rendered_frame
             .scene
@@ -817,7 +817,7 @@ mod tests {
             w.update(&mut cx, |_, window, _| {
                 let root_hitbox = window.rendered_frame.records.hitboxes()[0].id;
                 let root_hovered = |pos| {
-                    let ht = window.rendered_frame.hit_test(pos);
+                    let ht = window.rendered_frame.hit_test(pos, window.scale_factor());
                     ht.ids[..ht.hover_hitbox_count].contains(&root_hitbox)
                 };
                 assert_eq!(root_hovered(point(px(240.), px(40.))), show_early);

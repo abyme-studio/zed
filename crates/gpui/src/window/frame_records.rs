@@ -16,10 +16,10 @@ use super::{
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    ClipId, MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    scene::{Clips, OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -127,6 +127,8 @@ pub(crate) struct FrameRecord {
     pub(crate) layout_scopes: Vec<PathHash>,
     pub(crate) prepaint_children: Vec<Child>,
     pub(crate) paint_children: Vec<Child>,
+    /// The clip of the content mask the record was prepainted under, which a cached view compares.
+    clip: ClipId,
     last_used_frame: u64,
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
@@ -606,8 +608,9 @@ impl FrameRecords {
 
     /// Allocates a new child record attached to the current record and makes it active
     /// until [`Self::end_record`].
-    pub(crate) fn begin_prepaint(&mut self) -> FrameRecordId {
+    pub(crate) fn begin_prepaint(&mut self, clip: ClipId) -> FrameRecordId {
         let id = self.allocate();
+        self.records[id].clip = clip;
         self.attach_prepaint_child(id);
         self.open.push(self.current);
         self.current = id;
@@ -794,9 +797,9 @@ impl FrameRecords {
             .push(PaintOperation::EndLayer);
     }
 
-    pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
+    pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>, clips: &Clips) {
         let primitive = primitive.into();
-        let clipped_bounds = primitive.clipped_bounds();
+        let clipped_bounds = primitive.clipped_bounds(clips);
         if clipped_bounds.is_empty() {
             return;
         }
@@ -825,6 +828,28 @@ impl FrameRecords {
         self.records[current]
             .paint_operations
             .push(PaintOperation::AnimatedSprite(sprite, animation));
+    }
+
+    /// The clips that what is recorded names, as often as it does.
+    pub(crate) fn clips(&self) -> impl Iterator<Item = ClipId> {
+        self.records.values().flat_map(|record| {
+            let hitboxes = record
+                .hitboxes
+                .iter()
+                .map(|hitbox| hitbox.content_mask.clip);
+            let painted = record
+                .paint_operations
+                .iter()
+                .filter_map(|operation| match operation {
+                    PaintOperation::Primitive(primitive) => Some(primitive.content_mask().clip),
+                    PaintOperation::AnimatedSprite(sprite, _) => Some(sprite.content_mask.clip),
+                    PaintOperation::StartLayer
+                    | PaintOperation::FlatLayer(_)
+                    | PaintOperation::EndLayer
+                    | PaintOperation::Child(_) => None,
+                });
+            std::iter::once(record.clip).chain(hitboxes).chain(painted)
+        })
     }
 
     // --- Transaction checkpoint & rollback ---
@@ -1396,7 +1421,7 @@ mod tests {
 
         // Frame 1: root -> reused_child (painted so it is reusable).
         let prev_root = records.begin_frame();
-        let reused_child = records.begin_prepaint();
+        let reused_child = records.begin_prepaint(ClipId::NONE);
         records.end_record();
         records.begin_paint(reused_child);
         records.end_record();
@@ -1408,7 +1433,7 @@ mod tests {
         // then roll back. `new_mid` must be freed while `reused_child` stays alive and reusable.
         let prev_root = records.begin_frame();
         let checkpoint = records.checkpoint();
-        let new_mid = records.begin_prepaint();
+        let new_mid = records.begin_prepaint(ClipId::NONE);
         records.reuse_prepaint(reused_child);
         records.end_record();
 
@@ -1443,7 +1468,7 @@ mod tests {
         const DEPTH: usize = 2_000;
         let mut ids = Vec::with_capacity(DEPTH);
         for _ in 0..DEPTH {
-            ids.push(records.begin_prepaint());
+            ids.push(records.begin_prepaint(ClipId::NONE));
         }
         for _ in 0..DEPTH {
             records.end_record();

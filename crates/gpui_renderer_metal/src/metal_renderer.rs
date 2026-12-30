@@ -1804,7 +1804,10 @@ mod tests {
         let mut scene = Scene::default();
         scene.insert_primitive(gpui::Quad {
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
             background: gpui::red().into(),
             ..Default::default()
         });
@@ -1888,7 +1891,10 @@ mod tests {
         scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);

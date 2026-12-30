@@ -2043,22 +2043,35 @@ mod tests {
                                 point(px(x_clip.start), px(y_clip.start)),
                                 point(px(x_clip.end), px(y_clip.end)),
                             );
-                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                                let glyph = &line.runs[0].glyphs[0];
-                                let baseline =
-                                    (px(height) - line.ascent - line.descent) / 2. + line.ascent;
-                                window
-                                    .paint_glyph(
-                                        origin + point(px(0.), baseline) + glyph.position,
-                                        line.runs[0].font_id,
-                                        glyph.id,
-                                        line.font_size,
-                                        black(),
+                            window.with_content_mask(
+                                Some(ContentMask {
+                                    bounds,
+                                    ..Default::default()
+                                }),
+                                |window| {
+                                    let glyph = &line.runs[0].glyphs[0];
+                                    let baseline = (px(height) - line.ascent - line.descent) / 2.
+                                        + line.ascent;
+                                    window
+                                        .paint_glyph(
+                                            origin + point(px(0.), baseline) + glyph.position,
+                                            line.runs[0].font_id,
+                                            glyph.id,
+                                            line.font_size,
+                                            black(),
+                                        )
+                                        .unwrap();
+                                    line.paint(
+                                        origin,
+                                        px(height),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
                                     )
                                     .unwrap();
-                                line.paint(origin, px(height), TextAlign::Left, None, window, cx)
-                                    .unwrap();
-                            });
+                                },
+                            );
                         }
                     },
                 )

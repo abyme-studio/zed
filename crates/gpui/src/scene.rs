@@ -2,8 +2,11 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod clips;
 
 use bounds_tree::BoundsTree;
+pub use clips::Clip;
+pub(crate) use clips::Clips;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,14 +23,28 @@ use std::{
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
 
+/// Names a [`Clip`] of a [`Scene`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ClipId(pub(crate) u32);
+
+impl ClipId {
+    /// Names a clip that cuts nothing and leaves content where it is.
+    pub const NONE: Self = Self(0);
+}
+
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-/// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
-/// to leave room to support more complex shapes in the future.
+/// rendered: outside `bounds`, and outside what `clip` leaves, which may have round corners, fade,
+/// or place the content elsewhere in the window.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
-    /// The bounds
+    /// The bounds, in the coordinates that `clip` places in the window.
     pub bounds: Bounds<P>,
+    /// What else cuts the content, and where its coordinates are in the window.
+    pub clip: ClipId,
+    /// A whole number of 16-byte texels, for renderers that read masks from a texture.
+    pub pad: [u32; 3],
 }
 
 impl ContentMask<Pixels> {
@@ -35,13 +52,23 @@ impl ContentMask<Pixels> {
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.bounds.scale(factor),
+            clip: self.clip,
+            pad: self.pad,
         }
     }
 
-    /// Intersect the content mask with the given content mask.
+    /// Intersect the content mask with the given content mask, which is taken to be in the same
+    /// coordinates. The clip is this mask's, or the other's when this one has none.
     pub fn intersect(&self, other: &Self) -> Self {
-        let bounds = self.bounds.intersect(&other.bounds);
-        ContentMask { bounds }
+        ContentMask {
+            bounds: self.bounds.intersect(&other.bounds),
+            clip: if self.clip == ClipId::NONE {
+                other.clip
+            } else {
+                self.clip
+            },
+            pad: self.pad,
+        }
     }
 }
 
@@ -79,6 +106,8 @@ struct Layer {
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    /// Kept when the scene is cleared: hitboxes and recorded primitives name them too.
+    pub(crate) clips: Clips,
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
@@ -121,6 +150,15 @@ impl Scene {
         self.animations.clear();
     }
 
+    /// The clips that content masks name, each at the index its [`ClipId`] holds.
+    pub fn clips(&self) -> &[Clip] {
+        self.clips.as_slice()
+    }
+
+    pub fn insert_clip(&mut self, clip: Clip) -> ClipId {
+        self.clips.insert(clip)
+    }
+
     /// How long the window may wait between presents of this scene while only
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
@@ -159,6 +197,39 @@ impl Scene {
             + self.polychrome_sprites.len()
             + self.surfaces.len()
             + self.native_views.len()
+    }
+
+    /// The clips that the scene's primitives name, as often as they do.
+    pub(crate) fn clips_in_use(&self) -> impl Iterator<Item = ClipId> {
+        let Self {
+            clips: _,
+            layer_primitives,
+            primitive_bounds: _,
+            layer_stack: _,
+            layers: _,
+            native_view_paint_order: _,
+            shadows,
+            quads,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views,
+            animations: _,
+            sort_keys: _,
+        } = self;
+        let open = layer_primitives.iter().map(|it| it.content_mask().clip);
+        open.chain(shadows.iter().map(|it| it.content_mask.clip))
+            .chain(quads.iter().map(|it| it.content_mask.clip))
+            .chain(paths.iter().map(|it| it.paint.content_mask.clip))
+            .chain(underlines.iter().map(|it| it.content_mask.clip))
+            .chain(monochrome_sprites.iter().map(|it| it.content_mask.clip))
+            .chain(subpixel_sprites.iter().map(|it| it.content_mask.clip))
+            .chain(polychrome_sprites.iter().map(|it| it.content_mask.clip))
+            .chain(surfaces.iter().map(|it| it.content_mask.clip))
+            .chain(native_views.iter().map(|it| it.content_mask.clip))
     }
 
     pub fn push_layer(&mut self) {
@@ -227,12 +298,12 @@ impl Scene {
         let Some(first) = primitives.first() else {
             return;
         };
-        let mut bounds = first.clipped_bounds();
+        let mut bounds = first.clipped_bounds(&self.clips);
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for primitive in primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            bounds = bounds.join(&primitive.clipped_bounds(&self.clips));
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -250,7 +321,7 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
-        let clipped_bounds = primitive.clipped_bounds();
+        let clipped_bounds = primitive.clipped_bounds(&self.clips);
         if clipped_bounds.is_empty() {
             return false;
         }
@@ -713,10 +784,14 @@ impl Primitive {
         }
     }
 
-    pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-        self.transformation()
+    /// Where the primitive can draw, in the window.
+    pub(crate) fn clipped_bounds(&self, clips: &Clips) -> Bounds<ScaledPixels> {
+        let mask = self.content_mask();
+        let bounds = self
+            .transformation()
             .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+            .intersect(&mask.bounds);
+        clips.window_bounds(mask.clip, bounds)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
@@ -1390,7 +1465,10 @@ mod tests {
     fn quad(x: f32) -> Quad {
         Quad {
             bounds: square(x),
-            content_mask: ContentMask { bounds: square(x) },
+            content_mask: ContentMask {
+                bounds: square(x),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -1400,7 +1478,10 @@ mod tests {
             order: 0,
             wave_thickness: ScaledPixels(1.),
             bounds: square(x),
-            content_mask: ContentMask { bounds: square(x) },
+            content_mask: ContentMask {
+                bounds: square(x),
+                ..Default::default()
+            },
             color: Hsla::default(),
             thickness: ScaledPixels(1.),
             wavy: false.into(),
@@ -1451,7 +1532,10 @@ mod tests {
             id: NativeViewId::for_test(1),
             hitbox_id: HitboxId::placeholder(),
             bounds: square(0.),
-            content_mask: ContentMask { bounds: square(0.) },
+            content_mask: ContentMask {
+                bounds: square(0.),
+                ..Default::default()
+            },
             background: Hsla::default(),
         });
         scene.insert_primitive(quad(0.));
@@ -1471,7 +1555,10 @@ mod tests {
             id: NativeViewId::for_test(1),
             hitbox_id,
             bounds: square(x),
-            content_mask: ContentMask { bounds: square(x) },
+            content_mask: ContentMask {
+                bounds: square(x),
+                ..Default::default()
+            },
             background: Hsla::default(),
         };
         let first_hitbox = HitboxId::placeholder();
@@ -1573,7 +1660,10 @@ mod tests {
             id: NativeViewId::for_test(1),
             hitbox_id: HitboxId::placeholder(),
             bounds: square(0.),
-            content_mask: ContentMask { bounds: square(0.) },
+            content_mask: ContentMask {
+                bounds: square(0.),
+                ..Default::default()
+            },
             background: Hsla::default(),
         };
 
@@ -1614,7 +1704,7 @@ mod tests {
         let push_primitive = |ops: &mut Vec<PaintOperation<()>>,
                               layers: &mut Vec<OpenLayer>,
                               primitive: Primitive| {
-            let clipped = primitive.clipped_bounds();
+            let clipped = primitive.clipped_bounds(&Clips::default());
             if let Some(layer) = layers.last_mut() {
                 layer.record_primitive(&primitive, clipped);
             }

@@ -335,7 +335,10 @@ mod tests {
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),

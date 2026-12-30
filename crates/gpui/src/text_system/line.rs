@@ -1985,68 +1985,76 @@ mod tests {
                 font_size: None,
             };
             let bounds = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(30.)));
-            window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
-                let mask = window.content_mask().bounds;
-                let last = height * (rows - 1);
-                let placed =
-                    PlacedLine::new(&layout, &wraps, height, TextAlign::Left, layout.width);
-                let sprites = |window: &mut Window| {
-                    window
-                        .flatten_painted_scene()
-                        .monochrome_sprites
-                        .iter()
-                        .map(|glyph| (glyph.bounds, glyph.tile, glyph.color, glyph.content_mask))
-                        .collect::<Vec<_>>()
-                };
-                let baseline = layout.baseline_offset(height);
-                let edges = [
-                    mask.top() - last - baseline - offset - px(10.),
-                    mask.top() - last - baseline - offset,
-                    mask.top() - last,
-                    mask.top(),
-                    mask.bottom(),
-                ];
-                let mut visible = false;
-                for y in edges
-                    .into_iter()
-                    .flat_map(|edge| [px(edge.0.next_down()), edge, px(edge.0.next_up())])
-                    .chain(origins.iter().copied())
-                {
-                    window.clear_painted_scene();
-                    paint_line(
-                        placed.at(point(px(4.), y)),
-                        std::slice::from_ref(&plain),
-                        window,
-                        &mut |_, _, _, _, _| {},
-                    )
-                    .unwrap();
-                    let actual = sprites(window);
-                    window.clear_painted_scene();
-                    for index in 0..len {
-                        let origin = point(
-                            px(4.) + px(8.) * (index % columns),
-                            y + height * (index / columns) + baseline + offset,
-                        );
+            window.with_content_mask(
+                Some(crate::ContentMask {
+                    bounds,
+                    ..Default::default()
+                }),
+                |window| {
+                    let mask = window.content_mask().bounds;
+                    let last = height * (rows - 1);
+                    let placed =
+                        PlacedLine::new(&layout, &wraps, height, TextAlign::Left, layout.width);
+                    let sprites = |window: &mut Window| {
                         window
-                            .paint_glyph(
-                                origin,
-                                if index < split {
-                                    FontId(500)
-                                } else {
-                                    FontId(1)
-                                },
-                                GlyphId(index as u32 + 1),
-                                layout.font_size,
-                                black(),
-                            )
-                            .unwrap();
+                            .flatten_painted_scene()
+                            .monochrome_sprites
+                            .iter()
+                            .map(|glyph| {
+                                (glyph.bounds, glyph.tile, glyph.color, glyph.content_mask)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let baseline = layout.baseline_offset(height);
+                    let edges = [
+                        mask.top() - last - baseline - offset - px(10.),
+                        mask.top() - last - baseline - offset,
+                        mask.top() - last,
+                        mask.top(),
+                        mask.bottom(),
+                    ];
+                    let mut visible = false;
+                    for y in edges
+                        .into_iter()
+                        .flat_map(|edge| [px(edge.0.next_down()), edge, px(edge.0.next_up())])
+                        .chain(origins.iter().copied())
+                    {
+                        window.clear_painted_scene();
+                        paint_line(
+                            placed.at(point(px(4.), y)),
+                            std::slice::from_ref(&plain),
+                            window,
+                            &mut |_, _, _, _, _| {},
+                        )
+                        .unwrap();
+                        let actual = sprites(window);
+                        window.clear_painted_scene();
+                        for index in 0..len {
+                            let origin = point(
+                                px(4.) + px(8.) * (index % columns),
+                                y + height * (index / columns) + baseline + offset,
+                            );
+                            window
+                                .paint_glyph(
+                                    origin,
+                                    if index < split {
+                                        FontId(500)
+                                    } else {
+                                        FontId(1)
+                                    },
+                                    GlyphId(index as u32 + 1),
+                                    layout.font_size,
+                                    black(),
+                                )
+                                .unwrap();
+                        }
+                        let expected = sprites(window);
+                        assert_eq!(actual, expected, "y={y:?}");
+                        visible |= !expected.is_empty();
                     }
-                    let expected = sprites(window);
-                    assert_eq!(actual, expected, "y={y:?}");
-                    visible |= !expected.is_empty();
-                }
-                assert!(visible);
-            });
+                    assert!(visible);
+                },
+            );
         });
     }
 

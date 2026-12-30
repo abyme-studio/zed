@@ -321,6 +321,7 @@ mod tests {
                 overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
                 let mask = ContentMask {
                     bounds: Bounds::new(bounds.origin, size(px(100.), px(200.))),
+                    ..Default::default()
                 };
                 window.defer_draw(overlay, bounds.origin, 1, Some(mask));
             };

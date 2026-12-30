@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
+    AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, Clip, ColorSpace, ContentMask,
     Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PatternLines, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
     ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
@@ -362,7 +362,10 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
             animation: Default::default(),
             tile,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
             color: gpui::red(),
             transformation: TransformationMatrix::unit(),
         });
@@ -494,6 +497,37 @@ fn tiny_tile_churn_does_not_overlap_a_live_tile() -> Result<()> {
     Ok(())
 }
 
+/// A quad is cut to the round corners and faded by the clip its mask names, and by the one around it.
+#[test]
+fn a_clip_cuts_to_round_corners_and_fades() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::black()));
+
+    let place = || Clip::new(TransformationMatrix::unit()).expect("the unit matrix has an inverse");
+    let at = |x| Point::new(ScaledPixels(x), ScaledPixels(0.));
+    let round = scene.insert_clip(place().to_bounds(
+        Bounds::new(at(0.), Size::new(ScaledPixels(64.), ScaledPixels(64.))),
+        Corners::all(ScaledPixels(16.)),
+    ));
+    let faded = scene.insert_clip(place().fading(at(32.), at(64.)).inside(round));
+    let mut quad = solid_quad(0., 0., 64., 64., gpui::red());
+    quad.content_mask.clip = faded;
+    scene.insert_primitive(quad);
+    scene.finish();
+
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    assert_pixel(&image, 2, 2, BLACK);
+    assert_pixel(&image, 61, 61, BLACK);
+    assert_pixel(&image, 6, 6, RED);
+    assert_pixel(&image, 0, 32, RED);
+    assert_pixel(&image, 31, 32, RED);
+    // The center of the pixel at 48 is 16.5 of the fade's 32 along it.
+    assert_pixel(&image, 48, 32, [123, 0, 0, 255]);
+    assert_pixel(&image, 63, 32, [4, 0, 0, 255]);
+    Ok(())
+}
+
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
     Size {
         width: DevicePixels(width),
@@ -516,7 +550,10 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
-        content_mask: ContentMask { bounds },
+        content_mask: ContentMask {
+            bounds,
+            ..Default::default()
+        },
         background: color.into(),
         border_color: color,
         corner_radii: Corners::default(),
@@ -541,7 +578,10 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
         grayscale: false.into(),
         opacity: 1.0,
         bounds,
-        content_mask: ContentMask { bounds },
+        content_mask: ContentMask {
+            bounds,
+            ..Default::default()
+        },
         corner_radii: Corners::default(),
     });
     scene.finish();

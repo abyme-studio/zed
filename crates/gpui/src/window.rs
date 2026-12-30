@@ -30,20 +30,21 @@ use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
-    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
-    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    BoxShadow, Capslock, Clip, ClipId, ContentMask, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
+    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -684,7 +685,9 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hit_test = window.rendered_frame.hit_test(position);
+        let hit_test = window
+            .rendered_frame
+            .hit_test(position, window.scale_factor());
         hit_test
             .ids
             .iter()
@@ -1001,7 +1004,7 @@ impl Frame {
         if self.records.is_at_root() {
             self.scene.insert_primitive(primitive);
         } else {
-            self.records.insert_primitive(primitive);
+            self.records.insert_primitive(primitive, &self.scene.clips);
         }
     }
 
@@ -1111,12 +1114,24 @@ impl Frame {
         }
     }
 
-    pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+    /// The hitboxes at `position` in the window, whose device pixels per pixel is `scale_factor`.
+    pub(crate) fn hit_test(&self, position: Point<Pixels>, scale_factor: f32) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         self.records.hitboxes_rev(|hitbox| {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            let mask = &hitbox.content_mask;
+            let bounds = hitbox.bounds.intersect(&mask.bounds);
+            let is_hit = if mask.clip == ClipId::NONE {
+                bounds.contains(&position)
+            } else {
+                let clips = &self.scene.clips;
+                let window_position = position.scale(scale_factor);
+                let inverse = clips.inverse(mask.clip);
+                let position = inverse.apply(window_position.map(|value| px(value.0)));
+                bounds.contains(&position.map(|value| value / scale_factor))
+                    && clips.contains(mask.clip, window_position)
+            };
+            if is_hit {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1134,6 +1149,21 @@ impl Frame {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
         hit_test
+    }
+
+    /// Lets go of the clips that nothing drawn or recorded names any more, once they are many.
+    fn sweep_clips(&mut self) {
+        if !self.scene.clips.wants_sweep() {
+            return;
+        }
+        let mut used: FxHashSet<_> = self.records.clips().collect();
+        used.extend(
+            self.deferred_draws
+                .values()
+                .filter_map(|draw| Some(draw.content_mask?.clip)),
+        );
+        used.extend(self.scene.clips_in_use());
+        self.scene.clips.sweep(used);
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -3684,6 +3714,7 @@ impl Window {
                         point(start, bounds.top()),
                         point(end, bounds.bottom()),
                     ),
+                    ..underline.content_mask
                 },
                 ..underline
             });
@@ -3794,8 +3825,10 @@ impl Window {
 
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+        let mask = self.content_mask();
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: self.cover_bounds(mask.bounds),
+            ..mask.scale(self.scale_factor())
         }
     }
 
@@ -4023,6 +4056,7 @@ impl Window {
             );
         }
         self.rendered_frame.scene.finish();
+        self.rendered_frame.sweep_clips();
         self.rendered_frame
             .records
             .collect_painted_images(&mut self.rendered_frame.painted_images);
@@ -4048,7 +4082,9 @@ impl Window {
             .records
             .reconcile_native_view_hitboxes(&kept)
         {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            self.mouse_hit_test = self
+                .rendered_frame
+                .hit_test(self.mouse_position, self.scale_factor);
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4288,7 +4324,9 @@ impl Window {
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position, self.scale_factor);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -4582,7 +4620,8 @@ impl Window {
         &mut self,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (FrameRecordId, R) {
-        let id = self.rendered_frame.records.begin_prepaint();
+        let clip = self.content_mask().clip;
+        let id = self.rendered_frame.records.begin_prepaint(clip);
         let result = f(self);
         self.rendered_frame.records.end_record();
         (id, result)
@@ -4787,6 +4826,58 @@ impl Window {
         }
     }
 
+    /// Invoke the given function with its content cut to `bounds` with corners of `corner_radii`,
+    /// inside the current mask, as CSS cuts what is in a box with `overflow: hidden` and a
+    /// `border-radius`. The corners cut what is painted, not where the mouse hits. Call it in
+    /// prepaint and in paint alike, around the same elements.
+    pub fn with_rounded_mask<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mut mask = ContentMask {
+            bounds,
+            ..Default::default()
+        };
+        if corner_radii != Corners::default() {
+            // Where a quad of the same bounds has its edges.
+            let snapped = self.snap_bounds(bounds);
+            let corner_radii = self.snap_corner_radii(corner_radii, bounds.size, snapped.size);
+            mask.clip = self.insert_clip(|clip| clip.to_bounds(snapped, corner_radii));
+        }
+        self.with_content_mask(Some(mask), f)
+    }
+
+    /// Invoke the given function with its content fading along the line through `from`, up to which
+    /// it is whole, and `to`, from which on it is gone, inside the current mask. Call it in
+    /// prepaint and in paint alike, around the same elements.
+    pub fn with_fading_mask<R>(
+        &mut self,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if from == to {
+            return f(self);
+        }
+        let scale_factor = self.scale_factor();
+        let (from, to) = (from.scale(scale_factor), to.scale(scale_factor));
+        let mask = ContentMask {
+            clip: self.insert_clip(|clip| clip.fading(from, to)),
+            ..self.content_mask()
+        };
+        self.with_content_mask(Some(mask), f)
+    }
+
+    /// Adds the clip that `cut` makes of one inside the current mask's, in its coordinates.
+    fn insert_clip(&mut self, cut: impl FnOnce(Clip) -> Clip) -> ClipId {
+        let outer = self.content_mask().clip;
+        let clips = &mut self.rendered_frame.scene.clips;
+        let clip = Clip::new(clips.transformation(outer)).expect("a mask's clip has an inverse");
+        clips.insert(cut(clip).inside(clips.nearest_cut(outer)))
+    }
+
     /// Updates the global element offset relative to the current offset. This is used to implement
     /// scrolling. This method should only be called during the prepaint phase of element drawing.
     pub fn with_element_offset<R>(
@@ -4913,6 +5004,7 @@ impl Window {
                     origin: Point::default(),
                     size: self.viewport_size,
                 },
+                ..Default::default()
             })
     }
 
@@ -5375,6 +5467,7 @@ impl Window {
             self.rendered_frame.insert_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
+                    ..quad.content_mask
                 },
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
@@ -5409,6 +5502,7 @@ impl Window {
             self.rendered_frame.insert_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&strip),
+                    ..quad.content_mask
                 },
                 ..strip_quad
             });
@@ -6851,7 +6945,9 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position, self.scale_factor);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -8311,7 +8407,9 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self
+            .rendered_frame
+            .hit_test(self.mouse_position, self.scale_factor);
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
@@ -11552,6 +11650,7 @@ mod tests {
             let original_opacity = window.element_opacity();
             let mask = ContentMask {
                 bounds: Bounds::from_corners(point(px(4.), px(10.)), point(px(16.), px(12.))),
+                ..Default::default()
             };
             let style = UnderlineStyle {
                 thickness: px(2.),
@@ -11649,10 +11748,91 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_masked_content_keeps_its_clip_when_replayed(cx: &mut TestAppContext) {
+        struct Rounded;
+        impl Render for Rounded {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let bounds = Bounds::new(point(px(10.), px(0.)), size(px(20.), px(20.)));
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.with_rounded_mask(bounds, Corners::all(px(5.)), |window| {
+                            window.with_fading_mask(
+                                point(px(10.), px(0.)),
+                                point(px(30.), px(0.)),
+                                |window| window.paint_quad(crate::fill(bounds, crate::red())),
+                            );
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+        struct Root {
+            rounded: Entity<Rounded>,
+            radius: f32,
+        }
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let radius = px(self.radius);
+                div()
+                    .size_full()
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            // Every frame's clip is a new one, so that old ones are let go.
+                            for step in 0..100 {
+                                let bounds = Bounds::new(
+                                    point(px(50.), px(step as f32)),
+                                    size(px(40.), px(40.)),
+                                );
+                                window.with_rounded_mask(bounds, Corners::all(radius), |window| {
+                                    window.paint_quad(crate::fill(bounds, crate::blue()));
+                                });
+                            }
+                        },
+                    ))
+                    .child(
+                        crate::AnyView::from(self.rounded.clone())
+                            .cached(crate::StyleRefinement::default().size_full()),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, cx| Root {
+            rounded: cx.new(|_| Rounded),
+            radius: 1.,
+        });
+        let mut first = None;
+        for frame in 0..10 {
+            window
+                .update(cx, |root, _, cx| {
+                    root.radius = 1. + frame as f32;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                let red = scene
+                    .quads
+                    .iter()
+                    .find(|quad| quad.background.solid == crate::red());
+                let clip = red.expect("the cached view's quad").content_mask.clip;
+                let clip = scene.clips()[clip.0 as usize];
+                assert_eq!(*first.get_or_insert(clip), clip);
+                assert!(scene.clips().len() < 600, "{} clips", scene.clips().len());
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn test_empty_content_masks_remain_empty_when_snapped(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let viewport = ContentMask {
                 bounds: Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(100.))),
+                ..Default::default()
             };
             for fraction in [0., 0.25, 0.5, 0.75] {
                 for bounds in [
@@ -11672,22 +11852,28 @@ mod tests {
                     ),
                 ] {
                     window.with_content_mask(Some(viewport), |window| {
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            assert!(window.content_mask().bounds.is_empty());
-                            assert!(
-                                window.snapped_content_mask().bounds.is_empty(),
-                                "scale={}, bounds={bounds:?}",
-                                window.scale_factor(),
-                            );
-                            let count = window.flatten_painted_scene().len();
-                            window.paint_quad(crate::fill(bounds, crate::red()));
-                            window.paint_quad(crate::outline(
+                        window.with_content_mask(
+                            Some(ContentMask {
                                 bounds,
-                                crate::red(),
-                                Default::default(),
-                            ));
-                            assert_eq!(window.flatten_painted_scene().len(), count);
-                        });
+                                ..Default::default()
+                            }),
+                            |window| {
+                                assert!(window.content_mask().bounds.is_empty());
+                                assert!(
+                                    window.snapped_content_mask().bounds.is_empty(),
+                                    "scale={}, bounds={bounds:?}",
+                                    window.scale_factor(),
+                                );
+                                let count = window.flatten_painted_scene().len();
+                                window.paint_quad(crate::fill(bounds, crate::red()));
+                                window.paint_quad(crate::outline(
+                                    bounds,
+                                    crate::red(),
+                                    Default::default(),
+                                ));
+                                assert_eq!(window.flatten_painted_scene().len(), count);
+                            },
+                        );
                     });
                 }
             }
@@ -11698,16 +11884,22 @@ mod tests {
     fn test_nonempty_content_masks_keep_covering_fractional_edges(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let bounds = Bounds::new(point(px(30.25), px(40.25)), size(px(0.125), px(0.125)));
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let snapped = window.snapped_content_mask().bounds;
-                let scale = window.scale_factor();
-                assert_eq!(snapped, window.cover_bounds(bounds));
-                assert!(!snapped.is_empty());
-                assert_eq!(snapped.left().0, (30.25 * scale).floor());
-                assert_eq!(snapped.top().0, (40.25 * scale).floor());
-                assert_eq!(snapped.right().0, (30.375 * scale).ceil());
-                assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
-            });
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds,
+                    ..Default::default()
+                }),
+                |window| {
+                    let snapped = window.snapped_content_mask().bounds;
+                    let scale = window.scale_factor();
+                    assert_eq!(snapped, window.cover_bounds(bounds));
+                    assert!(!snapped.is_empty());
+                    assert_eq!(snapped.left().0, (30.25 * scale).floor());
+                    assert_eq!(snapped.top().0, (40.25 * scale).floor());
+                    assert_eq!(snapped.right().0, (30.375 * scale).ceil());
+                    assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
+                },
+            );
         });
     }
 
@@ -11887,6 +12079,7 @@ mod tests {
                             point(px(-1000.), px(-1000.)),
                             point(px(1000.), px(1000.)),
                         ),
+                        ..Default::default()
                     });
                     paint(window);
                     window.content_mask_stack.pop();

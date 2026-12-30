@@ -566,6 +566,7 @@ mod tests {
             PaintTestView(Rc::new(|window| {
                 let mask = ContentMask {
                     bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
+                    ..Default::default()
                 };
                 window.with_content_mask(Some(mask), |window| {
                     for (left, visible) in [(12., true), (16., false), (20., false)] {
@@ -1083,6 +1084,7 @@ mod tests {
                     move |bounds, _, window, _| {
                         let mask = ContentMask {
                             bounds: Bounds::new(bounds.top_right(), bounds.size),
+                            ..Default::default()
                         };
                         window.with_content_mask(clipped.then_some(mask), |window| {
                             window
