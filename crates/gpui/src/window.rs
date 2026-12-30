@@ -11641,8 +11641,8 @@ mod tests {
         assert_eq!(seen.downs, 0);
     }
 
-    /// A list of 1,000 px in a view of 100, over a bar of 100 that does not scroll. From 120 px to
-    /// 220 in the list is a box that scrolls by itself.
+    /// A list of 1,000 px in a view of 200, over a bar of 100 that does not scroll. From 200 px to
+    /// 300 in the list is a box that scrolls by itself.
     struct GlidingList {
         scroll: ScrollHandle,
         clicks: Rc<RefCell<Vec<&'static str>>>,
@@ -11664,7 +11664,7 @@ mod tests {
                     div()
                         .id("list")
                         .flex_none()
-                        .h(px(100.))
+                        .h(px(200.))
                         .w_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
@@ -11673,7 +11673,7 @@ mod tests {
                                 .id("row")
                                 .h(px(1000.))
                                 .w_full()
-                                .pt(px(120.))
+                                .pt(px(200.))
                                 .on_click(click("row"))
                                 .child(
                                     div()
@@ -11761,17 +11761,17 @@ mod tests {
     fn a_finger_on_a_box_in_a_list_that_glides_stops_the_list_and_is_no_tap(
         cx: &mut TestAppContext,
     ) {
-        assert!(tap_after_swipe(cx, 0., 90.).is_empty());
+        assert!(tap_after_swipe(cx, 0., 170.).is_empty());
     }
 
     #[gpui::test]
     fn a_tap_beside_a_list_that_glides_is_a_tap(cx: &mut TestAppContext) {
-        assert_eq!(tap_after_swipe(cx, 0., 150.), ["bar"]);
+        assert_eq!(tap_after_swipe(cx, 0., 250.), ["bar"]);
     }
 
     #[gpui::test]
     fn a_tap_on_a_list_swiped_to_its_end_is_a_tap(cx: &mut TestAppContext) {
-        assert_eq!(tap_after_swipe(cx, -880., 50.), ["row"]);
+        assert_eq!(tap_after_swipe(cx, -800., 50.), ["row"]);
     }
 
     #[gpui::test]
