@@ -623,7 +623,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if window.hover_is_hidden() {
             return false;
         }
         self.hit_test(window)
@@ -701,7 +701,7 @@ impl Hitbox {
     /// This can return `false` even when the hitbox contains the mouse, if a hitbox in front of
     /// this sets `HitboxBehavior::BlockMouse` (`InteractiveElement::occlude`) or
     /// `HitboxBehavior::BlockMouseExceptScroll` (`InteractiveElement::block_mouse_except_scroll`),
-    /// or if the current input modality is keyboard (see [`Window::last_input_was_keyboard`]).
+    /// or if a key press hid hover (see [`Window::set_keyboard_hides_hover`]).
     ///
     /// Handling of `ScrollEvent` should typically use `should_handle_scroll` instead.
     /// Concretely, this is due to use-cases like overlays that cause the elements under to be
@@ -1451,6 +1451,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    keyboard_hides_hover: bool,
     touch_gestures: TouchGestureRecognizer,
     /// What the scroll listeners run so far left of the scroll being dispatched, when one that
     /// says so ran ([`Self::on_scroll_event`]).
@@ -2684,6 +2685,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
+            keyboard_hides_hover: true,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4110,6 +4112,20 @@ impl Window {
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// Sets whether a key press hides hover until the mouse moves, as it does by default. An app
+    /// that wants hover to stay under a resting mouse, as a web page's does, sets it to false. Then
+    /// going between the mouse and the keyboard no longer draws every view again, so an element
+    /// styled by [`Self::last_input_was_keyboard`] (as `focus_visible` is) shows the change when its
+    /// view is next drawn.
+    pub fn set_keyboard_hides_hover(&mut self, hides: bool) {
+        self.keyboard_hides_hover = hides;
+    }
+
+    /// Whether nothing is hovered because the keyboard was the last input.
+    pub(crate) fn hover_is_hidden(&self) -> bool {
+        self.keyboard_hides_hover && self.last_input_was_keyboard()
     }
 
     /// Returns whether the last input event came from a touch screen.
@@ -7055,7 +7071,8 @@ impl Window {
                 self.last_input_modality
             }
         };
-        if self.last_input_modality != old_modality {
+        let touch = [old_modality, self.last_input_modality].contains(&InputModality::Touch);
+        if self.last_input_modality != old_modality && (self.keyboard_hides_hover || touch) {
             self.refresh();
         }
 
@@ -7638,7 +7655,9 @@ impl Window {
                         });
                         if self.last_input_modality != InputModality::Keyboard {
                             self.last_input_modality = InputModality::Keyboard;
-                            self.refresh();
+                            if self.keyboard_hides_hover {
+                                self.refresh();
+                            }
                         }
                     }
                 }
@@ -12037,6 +12056,43 @@ mod tests {
         window
             .update(cx, |_, window, _| assert_eq!(window.pointer(), Some(pen)))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_a_window_can_keep_hover_while_the_keyboard_is_used(cx: &mut TestAppContext) {
+        struct Row;
+        struct Hovering(crate::Entity<Row>);
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("row")
+                    .size_full()
+                    .hover(|style| style.bg(crate::red()))
+            }
+        }
+        impl Render for Hovering {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        let hovered = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                quads.iter().any(|q| q.background.solid == crate::red())
+            })
+        };
+        for (hides, after_a_key) in [(true, false), (false, true)] {
+            let window = cx.add_window(|_, cx| Hovering(cx.new(|_| Row)));
+            let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+            cx.update(|window, _| window.set_keyboard_hides_hover(hides));
+            cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::none());
+            cx.run_until_parked();
+            assert!(hovered(&mut cx), "hides: {hides}");
+            cx.simulate_keystrokes("a");
+            cx.run_until_parked();
+            assert_eq!(hovered(&mut cx), after_a_key, "hides: {hides}");
+        }
     }
 
     #[gpui::test]

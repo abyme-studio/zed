@@ -3299,7 +3299,7 @@ impl Interactivity {
                     // Layout runs before there is a hitbox, so it has to ignore hover after a key
                     // press here, as `HitboxId::is_hovered` does for paint.
                     !window.last_input_was_touch()
-                        && !window.last_input_was_keyboard()
+                        && !window.hover_is_hidden()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3319,7 +3319,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
-                        && !window.last_input_was_keyboard()
+                        && !window.hover_is_hidden()
                         && element_state
                             .hover_state
                             .as_ref()
