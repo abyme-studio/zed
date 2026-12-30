@@ -256,7 +256,10 @@ impl Element for Img {
                                         )
                                     }
                                     Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.width.into()),
+                                    | Length::Auto
+                                    | Length::MinContent
+                                    | Length::MaxContent
+                                    | Length::FitContent => Length::Definite(image_size.width.into()),
                                 };
                             }
 
@@ -271,7 +274,10 @@ impl Element for Img {
                                         )
                                     }
                                     Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.height.into()),
+                                    | Length::Auto
+                                    | Length::MinContent
+                                    | Length::MaxContent
+                                    | Length::FitContent => Length::Definite(image_size.height.into()),
                                 };
                             }
 
