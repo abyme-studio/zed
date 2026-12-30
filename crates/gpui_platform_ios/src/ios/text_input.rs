@@ -1,10 +1,10 @@
 use super::window::{IosWindowState, WindowReference};
 use gpui::{
-    Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration, TextInputMode,
-    TextInputStateChange, px,
+    Autocapitalize, Modifiers, PlatformInputHandler, TextInputAction, TextInputConfiguration,
+    TextInputMode, TextInputStateChange, px,
 };
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -154,6 +154,30 @@ define_class!(
             }
             resigned
         }
+
+        // A hardware keyboard's cmd-x, cmd-c, cmd-v and cmd-a reach a responder only as these
+        // actions, and only the ones it says it can perform. GPUI gets the keys they are.
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            if action == sel!(paste:) || action == sel!(selectAll:) {
+                true
+            } else if action == sel!(cut:) || action == sel!(copy:) {
+                self.with_handler(|handler| handler.selected_text_range(false))
+                    .flatten()
+                    .is_some_and(|selection| !selection.range.is_empty())
+            } else {
+                unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
+            }
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut_action(&self, _sender: Option<&AnyObject>) { self.press_key("x", Modifiers::command()); }
+        #[unsafe(method(copy:))]
+        fn copy_action(&self, _sender: Option<&AnyObject>) { self.press_key("c", Modifiers::command()); }
+        #[unsafe(method(paste:))]
+        fn paste_action(&self, _sender: Option<&AnyObject>) { self.press_key("v", Modifiers::command()); }
+        #[unsafe(method(selectAll:))]
+        fn select_all_action(&self, _sender: Option<&AnyObject>) { self.press_key("a", Modifiers::command()); }
 
         #[unsafe(method(reconcileTextInput))]
         fn reconcile_text_input(&self) {
@@ -527,6 +551,12 @@ impl TextInputView {
             .window
             .with_window(|window| window.with_input_handler(callback))
             .flatten()
+    }
+
+    fn press_key(&self, key: &str, modifiers: Modifiers) {
+        self.ivars()
+            .window
+            .with_window(|window| window.press_key(key, modifiers));
     }
 
     fn edit(&self, callback: impl FnOnce(&mut PlatformInputHandler)) {
@@ -991,6 +1021,10 @@ pub(super) mod tests {
                 .is_some()
         );
         view.tokenizer();
+        // SAFETY: the sender may be absent.
+        let can = |action| unsafe { view.canPerformAction_withSender(action, None) };
+        assert!(can(sel!(paste:)));
+        assert!(!can(sel!(copy:)), "nothing is selected");
         let delegate = InputDelegate::alloc(main_thread).set_ivars(RefCell::default());
         let delegate: Retained<InputDelegate> = unsafe { msg_send![super(delegate), init] };
         view.setInputDelegate(Some(ProtocolObject::from_ref(&*delegate)));
