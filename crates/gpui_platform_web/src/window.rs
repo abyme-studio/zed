@@ -456,13 +456,15 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
+            // The renderer dropped its atlas: the pending scene samples tiles that are gone.
+            let force_render = this.state.borrow_mut().renderer.needs_redraw();
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
                     callback(RequestFrameOptions {
                         bypass_inactive_throttling: false,
                         require_presentation: false,
-                        force_render: false,
+                        force_render,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
@@ -1018,8 +1020,11 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
-        gpui::DrawOutcome::Presented
+        if self.inner.state.borrow_mut().renderer.draw(scene) {
+            gpui::DrawOutcome::Presented
+        } else {
+            gpui::DrawOutcome::Failed
+        }
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
