@@ -748,6 +748,9 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    PatternLines = 4,
+    PatternDots = 5,
+    RadialGradient = 6,
 }
 
 /// A color space for color interpolation.
@@ -805,6 +808,30 @@ impl std::fmt::Debug for Background {
                 f,
                 "Checkerboard({:?}, {})",
                 self.solid, self.gradient_angle_or_pattern_height
+            ),
+            BackgroundTag::PatternLines => write!(
+                f,
+                "PatternLines({:?}, {}, {}, {})",
+                self.solid,
+                self.gradient_angle_or_pattern_height,
+                self.colors[0].percentage,
+                self.colors[1].percentage
+            ),
+            BackgroundTag::PatternDots => write!(
+                f,
+                "PatternDots({:?}, {}, {})",
+                self.solid, self.gradient_angle_or_pattern_height, self.colors[0].percentage
+            ),
+            BackgroundTag::RadialGradient => write!(
+                f,
+                "RadialGradient(at {}, {}; radii {}, {}; ring {}; {:?}, {:?})",
+                self.solid.h,
+                self.solid.s,
+                self.solid.l,
+                self.solid.a,
+                self.gradient_angle_or_pattern_height,
+                self.colors[0],
+                self.colors[1]
             ),
         }
     }
@@ -864,6 +891,80 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
         tag: BackgroundTag::Checkerboard,
         solid: color.into(),
         gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    }
+}
+
+/// Which way the lines of [`pattern_lines`] run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternLines {
+    /// Both ways: a grid.
+    Grid = 0,
+    /// Horizontal lines only.
+    Horizontal = 1,
+    /// Vertical lines only.
+    Vertical = 2,
+}
+
+/// Creates a background of lines `width` wide every `size` from the bounds' top left corner, in
+/// scaled pixels as [`checkerboard`]'s size: the grid lines CSS draws with a tiled
+/// `linear-gradient`.
+pub fn pattern_lines(
+    color: impl Into<Hsla>,
+    size: f32,
+    width: f32,
+    lines: PatternLines,
+) -> Background {
+    let mut background = Background {
+        tag: BackgroundTag::PatternLines,
+        solid: color.into(),
+        gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    };
+    background.colors[0].percentage = width;
+    background.colors[1].percentage = lines as u32 as f32;
+    background
+}
+
+/// Creates a background of discs of `radius`, one at the center of each `size` tile from the
+/// bounds' top left corner, in scaled pixels as [`checkerboard`]'s size: the dots CSS draws with a
+/// tiled `radial-gradient`.
+pub fn pattern_dots(color: impl Into<Hsla>, size: f32, radius: f32) -> Background {
+    let mut background = Background {
+        tag: BackgroundTag::PatternDots,
+        solid: color.into(),
+        gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    };
+    background.colors[0].percentage = radius;
+    background
+}
+
+/// Creates a radial gradient, as CSS's `radial-gradient(rx ry at x y, from, to)`: its `center` from
+/// the bounds' top left and its `radii`, in scaled pixels as [`checkerboard`]'s size. A stop's
+/// percentage runs from 0.0 at the center to 1.0 at the radii. A `ring` above 0.0 draws the gradient
+/// only in a band that many scaled pixels wide inside the quad's rounded edge: a rim lit from one
+/// point.
+///
+/// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/radial-gradient>
+pub fn radial_gradient(
+    center: (f32, f32),
+    radii: (f32, f32),
+    from: impl Into<LinearColorStop>,
+    to: impl Into<LinearColorStop>,
+    ring: f32,
+) -> Background {
+    Background {
+        tag: BackgroundTag::RadialGradient,
+        // A radial gradient draws no color from `solid`, which holds its center and radii.
+        solid: Hsla {
+            h: center.0,
+            s: center.1,
+            l: radii.0,
+            a: radii.1,
+        },
+        gradient_angle_or_pattern_height: ring,
+        colors: [from.into(), to.into()],
         ..Default::default()
     }
 }
@@ -962,7 +1063,10 @@ impl Background {
     /// Returns a new background color with the same hue, saturation, and lightness, but with a modified alpha value.
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
-        background.solid = background.solid.opacity(factor);
+        // A radial gradient's `solid` is its center and radii.
+        if self.tag != BackgroundTag::RadialGradient {
+            background.solid = background.solid.opacity(factor);
+        }
         background.colors = [
             self.colors[0].opacity(factor),
             self.colors[1].opacity(factor),
@@ -974,9 +1078,13 @@ impl Background {
     pub fn is_transparent(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+            BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => {
+                self.colors.iter().all(|c| c.color.is_transparent())
+            }
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
-            BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::Checkerboard
+            | BackgroundTag::PatternLines
+            | BackgroundTag::PatternDots => self.solid.is_transparent(),
         }
     }
 }

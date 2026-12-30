@@ -549,6 +549,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the border style of the element to round dots.
+    fn border_dotted(mut self) -> Self {
+        self.style().border_style = Some(BorderStyle::Dotted);
+        self
+    }
+
     /// Returns a mutable reference to the text style that has been configured on this element.
     fn text_style(&mut self) -> &mut TextStyleRefinement {
         let style: &mut StyleRefinement = self.style();

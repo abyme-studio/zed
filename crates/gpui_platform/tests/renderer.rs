@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PatternLines, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
     ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
-    linear_gradient,
+    linear_gradient, pattern_dots, pattern_lines, radial_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -146,6 +146,73 @@ fn gradient_preserves_hard_stop_order() -> Result<()> {
         assert_pixel(&image, 42, 2, BLUE);
         assert_pixel(&image, 43, 2, BLUE);
     }
+    Ok(())
+}
+
+#[test]
+fn patterns_tile_from_the_corner() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let red = gpui::red();
+    for (lines, on_vertical_line, on_horizontal_line) in [
+        (PatternLines::Grid, RED, RED),
+        (PatternLines::Horizontal, BLACK, RED),
+        (PatternLines::Vertical, RED, BLACK),
+    ] {
+        let background = pattern_lines(red, 10., 2., lines);
+        let image = render_gradient(renderer.as_mut(), 30, 30, background)?;
+        assert_pixel(&image, 10, 15, on_vertical_line);
+        assert_pixel(&image, 15, 10, on_horizontal_line);
+        assert_pixel(&image, 15, 15, BLACK);
+    }
+    let image = render_gradient(renderer.as_mut(), 30, 30, pattern_dots(red, 10., 3.))?;
+    assert_pixel(&image, 15, 15, RED);
+    assert_pixel(&image, 5, 25, RED);
+    assert_pixel(&image, 10, 10, BLACK);
+    assert_pixel(&image, 10, 15, BLACK);
+    Ok(())
+}
+
+#[test]
+fn a_radial_gradient_runs_from_its_center_to_its_radii() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let stops = (
+        linear_color_stop(gpui::red(), 0.),
+        linear_color_stop(gpui::blue(), 1.),
+    );
+    let gradient = |ring| radial_gradient((20.5, 10.5), (20., 10.), stops.0, stops.1, ring);
+    let image = render_gradient(renderer.as_mut(), 60, 30, gradient(0.))?;
+    assert_pixel(&image, 20, 10, RED);
+    assert_pixel(&image, 30, 10, [128, 0, 128, 255]);
+    assert_pixel(&image, 20, 15, [128, 0, 128, 255]);
+    assert_pixel(&image, 50, 10, BLUE);
+
+    let image = render_gradient(renderer.as_mut(), 60, 30, gradient(2.))?;
+    assert_pixel(&image, 20, 10, BLACK);
+    assert_pixel(&image, 59, 10, BLUE);
+    assert_pixel(&image, 55, 10, BLACK);
+    Ok(())
+}
+
+#[test]
+fn a_dotted_border_is_round_dots() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    // Dots 10 wide with gaps of 10 between them: they start at 0, 20, 40 and so on.
+    let mut quad = solid_quad(0., 0., 110., 110., gpui::black());
+    quad.border_style = BorderStyle::Dotted;
+    quad.border_color = gpui::red();
+    quad.border_widths = Edges::all(ScaledPixels(10.));
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(110, 110))?;
+    for x in [5, 25, 45, 105] {
+        assert_pixel(&image, x, 5, RED);
+        assert_pixel(&image, 5, x, RED);
+    }
+    assert_pixel(&image, 15, 5, BLACK);
+    // The corners of a dot's square are left out.
+    assert_pixel(&image, 20, 0, BLACK);
+    assert_pixel(&image, 55, 55, BLACK);
     Ok(())
 }
 

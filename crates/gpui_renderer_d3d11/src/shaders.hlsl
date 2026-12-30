@@ -56,6 +56,10 @@ struct Background {
     // 0u is Solid
     // 1u is LinearGradient
     // 2u is PatternSlash
+    // 3u is Checkerboard
+    // 4u is PatternLines
+    // 5u is PatternDots
+    // 6u is RadialGradient, whose `solid` is its center and radii
     uint tag;
     // 0u is sRGB color
     // 1u is Oklab color
@@ -315,7 +319,7 @@ PreparedBackground prepare_background(Background background) {
     output.tag = background.tag;
     output.color1 = float4(0.0, 0.0, 0.0, 0.0);
 
-    if (background.tag == 1) {
+    if (background.tag == 1 || background.tag == 6) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
         output.color1 = hsla_to_rgba(background.colors[1].color);
         // Interpolating in Oklab means converting the endpoints once rather
@@ -404,6 +408,43 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
             color.a *= saturate((x_index + y_index) % 2.0);
             break;
         }
+        case 4: {
+            // Lines colors[0].percentage wide every size from the corner, both ways (0),
+            // horizontal (1) or vertical (2).
+            float size = background.gradient_angle_or_pattern_height;
+            float width = background.colors[0].percentage;
+            uint lines = uint(background.colors[1].percentage);
+            float2 relative_position = position - bounds.origin;
+            float2 into = relative_position - size * floor(relative_position / size);
+            float2 across = saturate(width - into + 0.5) * saturate(into + 0.5);
+            color.a *= max(lines != 1 ? across.x : 0.0, lines != 2 ? across.y : 0.0);
+            break;
+        }
+        case 5: {
+            // A disc of radius colors[0].percentage at the center of each tile.
+            float size = background.gradient_angle_or_pattern_height;
+            float radius = background.colors[0].percentage;
+            float2 relative_position = position - bounds.origin;
+            float2 into = relative_position - size * floor(relative_position / size) - size / 2.0;
+            color.a *= saturate(radius - length(into) + 0.5);
+            break;
+        }
+        case 6: {
+            float2 center = bounds.origin + float2(background.solid.h, background.solid.s);
+            float2 radii = max(float2(background.solid.l, background.solid.a), 0.0001);
+            float start = background.colors[0].percentage;
+            float end = background.colors[1].percentage;
+            float progress = length((position - center) / radii);
+            float t = saturate((progress - start) / max(end - start, 0.0001));
+            color = lerp(prepared.color0, prepared.color1, t);
+            if (background.color_space == 1) {
+                color = oklab_to_srgb(color);
+            }
+            float dither = dither_offset(position);
+            color.rgb += dither * 1.0 / 255.0;
+            color.a   += dither * 1.5 / 255.0;
+            break;
+        }
     }
 
     return color;
@@ -442,6 +483,19 @@ float dash_alpha(
     float signed_distance = abs(centered) - half_length;
     // Antialiased alpha based on the signed distance
     return saturate(antialias_threshold - signed_distance / dash_velocity);
+}
+
+// Returns the alpha of a dash, or of a dotted border's dot: as wide as the dash
+// is long, on the border's middle line.
+float dash_or_dot_alpha(bool dotted, float outer_sdf, float t, float period, float length,
+                        float dash_velocity, float antialias_threshold) {
+    if (!dotted) {
+        return dash_alpha(t, period, length, dash_velocity, antialias_threshold);
+    }
+    float radius = length / dash_velocity / 2.0;
+    float along = (fmod(t + (period - length) / 2.0, period) - period / 2.0) / dash_velocity;
+    float across = outer_sdf + radius;
+    return saturate(antialias_threshold - (sqrt(along * along + across * across) - radius));
 }
 
 // This approximates distance to the nearest point to a quarter ellipse in a way
@@ -546,6 +600,15 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     Quad quad = quads[input.quad_id];
     float4 background =
         background_color(input.background, quad.background, quad.bounds, input.position.xy);
+
+    // A radial gradient's ring is a band of that width inside the quad's edge.
+    float ring = quad.background.gradient_angle_or_pattern_height;
+    if (quad.background.tag == 6 && ring > 0.0) {
+        float edge = quad_sdf(input.position.xy, quad.bounds, quad.corner_radii);
+        background.a *= saturate(0.5 - edge) * saturate(ring + 0.5 + edge);
+        return background;
+    }
+
     bool unrounded = !has_rounded_corners(quad.corner_radii);
 
     float2 size = quad.bounds.size;
@@ -640,8 +703,10 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     float4 color = background;
     if (border_sdf < antialias_threshold) {
         float4 border_color = input.border_color;
-        // Dashed border logic when border_style == 1
-        if (quad.border_style == 1) {
+        // Dashed border logic when border_style == 1. The round dots of a dotted border, 2, are
+        // laid out the same way.
+        if (quad.border_style == 1 || quad.border_style == 2) {
+            bool dotted = quad.border_style == 2;
             // Position along the perimeter in "dash space", where each dash
             // period has length 1
             float t = 0.0;
@@ -654,8 +719,9 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             // used by browsers, but also avoids dashes from different segments
             // overlapping when dash size is smaller than the border width.
             //
-            // Dash pattern: (2 * border width) dash, (1 * border width) gap
-            const float dash_length_per_width = 2.0;
+            // Dash pattern: (2 * border width) dash, (1 * border width) gap.
+            // A dot is (1 * border width) across.
+            const float dash_length_per_width = dotted ? 1.0 : 2.0;
             const float dash_gap_per_width = 1.0;
             const float dash_period_per_width = dash_length_per_width + dash_gap_per_width;
 
@@ -797,7 +863,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
                 // Adjust dash gap to evenly divide max_t
                 float dash_count = floor(max_t);
                 float dash_period = max_t / dash_count;
-                border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity, antialias_threshold);
+                border_color.a *= dash_or_dot_alpha(dotted, outer_sdf, t, dash_period, dash_length, dash_velocity, antialias_threshold);
             } else if (unrounded) {
                 // When there isn't enough space for the full gap between the
                 // two start / end dashes of a straight border, reduce gap to
@@ -805,7 +871,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
                 float dash_gap = max_t - dash_length;
                 if (dash_gap > 0.0) {
                     float dash_period = dash_length + dash_gap;
-                    border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity, antialias_threshold);
+                    border_color.a *= dash_or_dot_alpha(dotted, outer_sdf, t, dash_period, dash_length, dash_velocity, antialias_threshold);
                 }
             }
         }

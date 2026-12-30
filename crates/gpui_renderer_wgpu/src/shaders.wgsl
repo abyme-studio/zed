@@ -150,6 +150,10 @@ struct Background {
     // 1u is LinearGradient
     // 2u is PatternSlash
     // 3u is Checkerboard
+    // 4u is PatternLines
+    // 5u is PatternDots
+    // 6u is RadialGradient, whose `solid` is its center and radii
+    // 3u is Checkerboard
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
@@ -412,7 +416,7 @@ fn prepare_background(background: Background) -> PreparedBackground {
     result.tag = background.tag;
     result.color1 = vec4<f32>(0.0);
 
-    if (background.tag == 1u) {
+    if (background.tag == 1u || background.tag == 6u) {
         // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
         // Converting the endpoints to Oklab once avoids converting at every
         // stop evaluation.
@@ -499,6 +503,39 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let y_index = floor(relative_position.y / cell_size);
             color.a *= saturate((x_index + y_index) % 2.0);
         }
+        case 4u: {
+            // Lines colors[0].percentage wide every size from the corner, both ways (0),
+            // horizontal (1) or vertical (2).
+            let size = background.gradient_angle_or_pattern_height;
+            let width = background.colors[0].percentage;
+            let lines = u32(background.colors[1].percentage);
+            let relative_position = position - bounds.origin;
+            let into = relative_position - size * floor(relative_position / size);
+            let across = saturate(vec2<f32>(width) - into + 0.5) * saturate(into + 0.5);
+            color.a *= max(select(0.0, across.x, lines != 1u), select(0.0, across.y, lines != 2u));
+        }
+        case 5u: {
+            // A disc of radius colors[0].percentage at the center of each tile.
+            let size = background.gradient_angle_or_pattern_height;
+            let radius = background.colors[0].percentage;
+            let relative_position = position - bounds.origin;
+            let into = relative_position - size * floor(relative_position / size) - size / 2.0;
+            color.a *= saturate(radius - length(into) + 0.5);
+        }
+        case 6u: {
+            let center = bounds.origin + vec2<f32>(background.solid.h, background.solid.s);
+            let radii = max(vec2<f32>(background.solid.l, background.solid.a), vec2<f32>(0.0001));
+            let start = background.colors[0].percentage;
+            let end = background.colors[1].percentage;
+            let progress = length((position - center) / radii);
+            let t = saturate((progress - start) / max(end - start, 0.0001));
+            color = mix(prepared.color0, prepared.color1, t);
+            if (background.color_space == 1u) {
+                color = linear_to_srgba(oklab_to_linear_srgb(color));
+            }
+            let dither = dither_offset(position);
+            color = vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
+        }
         default: {}
     }
 
@@ -568,6 +605,8 @@ struct QuadVarying {
     @location(8) @interpolate(flat) background_params: vec3<f32>,
     // The background's color space and the border style.
     @location(9) @interpolate(flat) styles: vec2<u32>,
+    // A radial gradient's center and radii.
+    @location(10) @interpolate(flat) background_ellipse: vec4<f32>,
 }
 
 @vertex
@@ -599,6 +638,8 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
         quad.background.colors[0].percentage, quad.background.colors[1].percentage);
     out.styles = vec2<u32>(quad.background.color_space, quad.border_style);
+    let solid = quad.background.solid;
+    out.background_ellipse = vec4<f32>(solid.h, solid.s, solid.l, solid.a);
     return out;
 }
 
@@ -616,12 +657,22 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.border_style = input.styles.y;
     quad.background.tag = input.background_tag;
     quad.background.color_space = input.styles.x;
+    let ellipse = input.background_ellipse;
+    quad.background.solid = Hsla(ellipse.x, ellipse.y, ellipse.z, ellipse.w);
     quad.background.gradient_angle_or_pattern_height = input.background_params.x;
     quad.background.colors[0].percentage = input.background_params.y;
     quad.background.colors[1].percentage = input.background_params.z;
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
+
+    // A radial gradient's ring is a band of that width inside the quad's edge.
+    let ring = quad.background.gradient_angle_or_pattern_height;
+    if (quad.background.tag == 6u && ring > 0.0) {
+        let edge = quad_sdf(input.position.xy, quad.bounds, quad.corner_radii);
+        return blend_color(background, saturate(0.5 - edge) * saturate(ring + 0.5 + edge));
+    }
+
     let unrounded = !has_rounded_corners(quad.corner_radii);
 
     let size = quad.bounds.size;
@@ -725,8 +776,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     if (border_sdf < antialias_threshold) {
         var border_color = input.border_color;
 
-        // Dashed border logic when border_style == 1
-        if (quad.border_style == 1) {
+        // Dashed border logic when border_style == 1. The round dots of a dotted border, 2, are
+        // laid out the same way.
+        if (quad.border_style == 1 || quad.border_style == 2) {
+            let dotted = quad.border_style == 2;
+
             // Position along the perimeter in "dash space", where each dash
             // period has length 1
             var t = 0.0;
@@ -739,8 +793,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             // used by browsers, but also avoids dashes from different segments
             // overlapping when dash size is smaller than the border width.
             //
-            // Dash pattern: (2 * border width) dash, (1 * border width) gap
-            let dash_length_per_width = 2.0;
+            // Dash pattern: (2 * border width) dash, (1 * border width) gap.
+            // A dot is (1 * border width) across.
+            let dash_length_per_width = select(2.0, 1.0, dotted);
             let dash_gap_per_width = 1.0;
             let dash_period_per_width = dash_length_per_width + dash_gap_per_width;
 
@@ -896,7 +951,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                 // Adjust dash gap to evenly divide max_t.
                 let dash_count = floor(max_t);
                 let dash_period = max_t / dash_count;
-                border_color.a *= dash_alpha(
+                border_color.a *= dash_or_dot_alpha(
+                    dotted,
+                    outer_sdf,
                     t,
                     dash_period,
                     dash_length,
@@ -909,7 +966,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                 let dash_gap = max_t - dash_length;
                 if (dash_gap > 0.0) {
                     let dash_period = dash_length + dash_gap;
-                    border_color.a *= dash_alpha(
+                    border_color.a *= dash_or_dot_alpha(
+                        dotted,
+                        outer_sdf,
                         t,
                         dash_period,
                         dash_length,
@@ -956,6 +1015,19 @@ fn dash_alpha(t: f32, period: f32, length: f32, dash_velocity: f32, antialias_th
     let signed_distance = abs(centered) - half_length;
     // Antialiased alpha based on the signed distance.
     return saturate(antialias_threshold - signed_distance / dash_velocity);
+}
+
+// Returns the alpha of a dash, or of a dotted border's dot: as wide as the dash
+// is long, on the border's middle line.
+fn dash_or_dot_alpha(dotted: bool, outer_sdf: f32, t: f32, period: f32, length: f32,
+    dash_velocity: f32, antialias_threshold: f32) -> f32 {
+    if (!dotted) {
+        return dash_alpha(t, period, length, dash_velocity, antialias_threshold);
+    }
+    let radius = length / dash_velocity / 2.0;
+    let along = (fmod(t + (period - length) / 2.0, period) - period / 2.0) / dash_velocity;
+    let distance = sqrt(along * along + (outer_sdf + radius) * (outer_sdf + radius));
+    return saturate(antialias_threshold - (distance - radius));
 }
 
 // This approximates distance to the nearest point to a quarter ellipse in a way
