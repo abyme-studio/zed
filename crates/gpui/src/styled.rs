@@ -3,7 +3,8 @@ use crate::{
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
     GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
     SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
-    TextStyleRefinement, TextWrapStyle, UnderlineStyle, WhiteSpace, WordBreak, px, relative, rems,
+    TextStyleRefinement, TextWrapStyle, Transformation, UnderlineStyle, WhiteSpace, WordBreak, px,
+    relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -801,6 +802,13 @@ pub trait Styled: Sized {
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
+        self
+    }
+
+    /// Scales, rotates and moves this element and its children where they are painted and hit
+    /// tested, about the element's center, leaving layout unchanged. As CSS's `transform`.
+    fn transform(mut self, transformation: Transformation) -> Self {
+        self.style().transformation = Some(transformation);
         self
     }
 

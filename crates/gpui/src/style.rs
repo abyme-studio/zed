@@ -10,7 +10,8 @@ use crate::{
     CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
     FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
-    TextRun, UnderlineStyle, WrapOptions, black, phi, point, px, rems, size,
+    TextRun, Transformation, TransformationMatrix, UnderlineStyle, WrapOptions, black, phi, point,
+    px, rems, size,
 };
 use gpui_util::canonical_float_bits;
 use refineable::Refineable;
@@ -299,6 +300,10 @@ pub struct Style {
 
     /// The opacity of this element
     pub opacity: Option<f32>,
+
+    /// How this element and its children are scaled, rotated and moved where they are painted
+    /// and hit tested, about the element's center, as CSS's `transform`. Layout is unchanged.
+    pub transformation: Option<Transformation>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -679,6 +684,13 @@ impl Style {
             .is_some_and(|fill| fill.color().is_some_and(|color| !color.is_transparent()))
     }
 
+    /// The transformation this style asks for of an element at `bounds`, in logical pixels.
+    pub(crate) fn transformation_matrix(&self, bounds: Bounds<Pixels>) -> TransformationMatrix {
+        self.transformation
+            .map(|transformation| transformation.into_matrix(bounds.center(), 1.))
+            .unwrap_or_default()
+    }
+
     /// Get the text style in this element style.
     pub fn text_style(&self) -> Option<&TextStyleRefinement> {
         if self.text.is_some() {
@@ -784,6 +796,7 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            transformation: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

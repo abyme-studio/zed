@@ -528,6 +528,142 @@ fn a_clip_cuts_to_round_corners_and_fades() -> Result<()> {
     Ok(())
 }
 
+/// Under a clip that turns and scales, every kind of primitive is drawn where it places it, and cut
+/// by the rectangle around it.
+#[test]
+fn a_clip_turns_what_is_drawn_under_it() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let tile = insert_image(&*renderer.sprite_atlas(), 1, device_size(1, 1), &bgra(RED))?;
+    let mask_tile = insert_svg(&*renderer.sprite_atlas(), "red", device_size(1, 1), &[255])?;
+    let at = |x, y| Point::new(ScaledPixels(x), ScaledPixels(y));
+    let square =
+        |x, y, side: f32| Bounds::new(at(x, y), Size::new(ScaledPixels(side), ScaledPixels(side)));
+    // A square of 10 at 27, twice as large and turned by 45 degrees about (32, 32): a diamond that
+    // reaches 14.1 from there, of which only what is left of 40 is to be seen.
+    let bounds = square(27., 27., 10.);
+    let red = gpui::red();
+    let mut path = gpui::PathBuilder::fill();
+    path.add_polygon(
+        &[(27., 27.), (37., 27.), (37., 37.), (27., 37.)]
+            .map(|(x, y)| Point::new(gpui::px(x), gpui::px(y))),
+        true,
+    );
+    let path = path.build()?;
+    let quad = solid_quad(27., 27., 10., 10., red);
+    let primitives: [(&str, gpui::Primitive); 7] = [
+        ("quad", quad.into()),
+        (
+            "bordered quad",
+            Quad {
+                border_widths: Edges::all(ScaledPixels(5.)),
+                ..quad
+            }
+            .into(),
+        ),
+        (
+            "shadow",
+            gpui::Shadow {
+                bounds,
+                shape_bounds: bounds,
+                content_mask: quad.content_mask,
+                color: red,
+                order: 0,
+                blur_radius: ScaledPixels(0.),
+                corner_radii: Corners::default(),
+                shape_corner_radii: Corners::default(),
+                inset: false.into(),
+                pad: 0,
+            }
+            .into(),
+        ),
+        (
+            "path",
+            gpui::PaintedPath::new(
+                path,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), Size::new(gpui::px(64.), gpui::px(64.))),
+                    ..Default::default()
+                },
+                red.into(),
+            )
+            .into(),
+        ),
+        (
+            "underline",
+            gpui::Underline {
+                bounds,
+                content_mask: quad.content_mask,
+                color: red,
+                thickness: ScaledPixels(10.),
+                order: 0,
+                wave_thickness: ScaledPixels(0.),
+                wavy: false.into(),
+            }
+            .into(),
+        ),
+        (
+            "monochrome sprite",
+            MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: mask_tile,
+                bounds,
+                content_mask: quad.content_mask,
+                color: red,
+                transformation: TransformationMatrix::unit(),
+            }
+            .into(),
+        ),
+        (
+            "polychrome sprite",
+            PolychromeSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds,
+                content_mask: quad.content_mask,
+                corner_radii: Corners::default(),
+            }
+            .into(),
+        ),
+    ];
+    for (name, mut primitive) in primitives {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::black()));
+        let place = Clip::new(TransformationMatrix::unit()).context("no inverse")?;
+        let around = scene.insert_clip(place.to_bounds(square(-24., 0., 64.), Corners::default()));
+        let turn = TransformationMatrix::unit()
+            .translate(at(32., 32.))
+            .rotate(gpui::radians(std::f32::consts::FRAC_PI_4))
+            .scale(Size::new(2., 2.))
+            .translate(at(-32., -32.));
+        let turned = scene.insert_clip(Clip::new(turn).context("no inverse")?.inside(around));
+        primitive.content_mask_mut().clip = turned;
+        scene.insert_primitive(primitive);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for (x, y, color) in [
+            (32, 32, RED),
+            (32, 20, RED),
+            (20, 32, RED),
+            (38, 32, RED),
+            (42, 32, BLACK),
+            (23, 23, BLACK),
+            (32, 15, BLACK),
+        ] {
+            let actual = rgba_pixel(&image, x, y);
+            assert!(
+                colors_match(actual, color),
+                "{name} at ({x}, {y}) was {actual:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
     Size {
         width: DevicePixels(width),

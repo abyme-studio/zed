@@ -108,9 +108,7 @@ async fn exercise(cx: &mut AsyncApp) {
                     len: text.len(),
                     font: font("IBM Plex Sans"),
                     color: black(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
+                    ..Default::default()
                 };
                 window
                     .text_system()

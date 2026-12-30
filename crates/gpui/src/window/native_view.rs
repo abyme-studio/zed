@@ -233,7 +233,7 @@ impl Element for NativeViewElement {
         };
         let id = self.0.0.id;
         let bounds = window.snap_bounds(hitbox.bounds);
-        let content_mask = window.snapped_content_mask();
+        let (bounds, content_mask) = window.upright(bounds);
         window.rendered_frame.insert_primitive(PaintNativeView {
             order: 0,
             id,

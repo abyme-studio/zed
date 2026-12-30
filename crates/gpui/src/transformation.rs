@@ -3,7 +3,13 @@ use crate::{
     linear, point, px, quadratic, radians, size, turns,
 };
 use gpui_util::canonical_float_bits;
-use std::time::Duration;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt::Debug,
+    ops::{Add, Sub},
+    time::Duration,
+};
 
 /// A data type representing a 2 dimensional transformation that can be applied to an element.
 #[derive(Debug, Clone, Copy)]
@@ -128,8 +134,27 @@ impl TransformationMatrix {
         })
     }
 
+    /// This transformation with its translation multiplied by `factor`: the same transformation
+    /// in units `factor` times smaller, as from logical to device pixels.
+    pub fn scale_translation(self, factor: f32) -> Self {
+        Self {
+            rotation_scale: self.rotation_scale,
+            translation: self.translation.map(|value| value * factor),
+        }
+    }
+
+    /// Whether what was upright stays so: nothing is turned or slanted.
+    pub(crate) fn keeps_upright(&self) -> bool {
+        let [[_, xy], [yx, _]] = self.rotation_scale;
+        xy == 0. && yx == 0.
+    }
+
     /// The smallest bounds that contain `bounds` once it is transformed.
-    pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    pub(crate) fn transform_bounds<P>(&self, bounds: Bounds<P>) -> Bounds<P>
+    where
+        P: Copy + Debug + Default + PartialEq + PartialOrd + Into<f32> + From<f32>,
+        P: Add<Output = P> + Sub<Output = P>,
+    {
         if *self == Self::unit() {
             return bounds;
         }
@@ -142,9 +167,10 @@ impl TransformationMatrix {
             bounds.bottom_right(),
         ]
         .map(|corner| {
+            let (x, y): (f32, f32) = (corner.x.into(), corner.y.into());
             Point::new(
-                ScaledPixels(xx * corner.x.0 + xy * corner.y.0 + translate_x),
-                ScaledPixels(yx * corner.x.0 + yy * corner.y.0 + translate_y),
+                P::from(xx * x + xy * y + translate_x),
+                P::from(yx * x + yy * y + translate_y),
             )
         });
         let [first, rest @ ..] = corners;
@@ -172,9 +198,11 @@ impl Default for TransformationMatrix {
     }
 }
 
-/// A transformation to apply to an SVG element.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A transformation to apply to an SVG element, or to any element and its children with
+/// [`Styled::transform`](crate::Styled::transform).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Transformation {
+    #[schemars(with = "[f32; 2]")]
     scale: Size<f32>,
     translate: Point<Pixels>,
     rotate: Radians,

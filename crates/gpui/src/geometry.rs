@@ -2646,6 +2646,7 @@ impl From<Pixels> for Corners<Pixels> {
     PartialEq,
     Serialize,
     Deserialize,
+    JsonSchema,
     Debug,
 )]
 #[repr(transparent)]
@@ -3303,6 +3304,12 @@ impl From<ScaledPixels> for f64 {
 impl From<ScaledPixels> for u32 {
     fn from(pixels: ScaledPixels) -> Self {
         pixels.0 as u32
+    }
+}
+
+impl From<ScaledPixels> for f32 {
+    fn from(pixels: ScaledPixels) -> Self {
+        pixels.0
     }
 }
 

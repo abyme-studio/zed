@@ -2179,36 +2179,42 @@ impl Interactivity {
                 }
 
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(
-                        style.overflow_mask(bounds, window.rem_size()),
-                        |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                            } else {
-                                None
-                            };
+                    let transformation = style.transformation_matrix(bounds);
+                    window.with_transformation(transformation, |window| {
+                        window.with_content_mask(
+                            style.overflow_mask(bounds, window.rem_size()),
+                            |window| {
+                                let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                                    Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                } else {
+                                    None
+                                };
 
-                            // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the bounds from this frame rather than the
-                            // ones from when the tooltip was scheduled.
-                            if self.tooltip_builder.is_some()
-                                && let Some(hitbox) = hitbox.as_ref()
-                                && let Some(element_state) = element_state.as_mut()
-                            {
-                                element_state
-                                    .tooltip_source_bounds
-                                    .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
-                            }
+                                // Window prepaint checks whether the active tooltip is still hovered
+                                // after this, so it needs the bounds from this frame rather than the
+                                // ones from when the tooltip was scheduled.
+                                if self.tooltip_builder.is_some()
+                                    && let Some(hitbox) = hitbox.as_ref()
+                                    && let Some(element_state) = element_state.as_mut()
+                                {
+                                    element_state
+                                        .tooltip_source_bounds
+                                        .get_or_insert_with(Default::default)
+                                        .set(window.drawn_bounds(
+                                            hitbox.bounds.intersect(&hitbox.content_mask.bounds),
+                                        ));
+                                }
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, content_size, &style, window);
-                            let pushed_group =
-                                if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
-                                    let contains_mouse = hitbox
-                                        .bounds
-                                        .intersect(&hitbox.content_mask.bounds)
-                                        .contains(&window.mouse_position());
+                                let scroll_offset = self.clamp_scroll_position(
+                                    bounds,
+                                    content_size,
+                                    &style,
+                                    window,
+                                );
+                                let pushed_group = if let (Some(group), Some(hitbox)) =
+                                    (&self.group, &hitbox)
+                                {
+                                    let contains_mouse = hitbox.is_hit(&window.mouse_position());
                                     let depth = window.rendered_frame.records.depth() as u32;
                                     window.prepaint_group_hover.push((
                                         group.clone(),
@@ -2219,15 +2225,16 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
-                            });
-                            if pushed_group {
-                                window.prepaint_group_hover.pop();
-                            }
-                            result
-                        },
-                    )
+                                let result = window.with_element_opacity(style.opacity, |window| {
+                                    f(&style, scroll_offset, hitbox, window, cx)
+                                });
+                                if pushed_group {
+                                    window.prepaint_group_hover.pop();
+                                }
+                                result
+                            },
+                        )
+                    })
                 })
             },
         )
@@ -2380,87 +2387,102 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
-                                |window| {
-                                    let focus_handle = self.tracked_focus_handle.clone();
-                                    let paint = |window: &mut Window| {
-                                        if let Some(hitbox) = hitbox {
-                                            #[cfg(debug_assertions)]
-                                            self.paint_debug_info(
-                                                global_id, hitbox, &style, window, cx,
-                                            );
+                let transformation = style.transformation_matrix(bounds);
+                window.with_transformation(transformation, |window| {
+                    window.with_element_opacity(style.opacity, |window| {
+                        style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                            window.with_text_style(style.text_style().cloned(), |window| {
+                                window.with_content_mask(
+                                    style.overflow_mask(bounds, window.rem_size()),
+                                    |window| {
+                                        let focus_handle = self.tracked_focus_handle.clone();
+                                        let paint = |window: &mut Window| {
+                                            if let Some(hitbox) = hitbox {
+                                                #[cfg(debug_assertions)]
+                                                self.paint_debug_info(
+                                                    global_id, hitbox, &style, window, cx,
+                                                );
 
-                                            if cx.has_active_drag() {
-                                                if let Some(mouse_cursor) =
-                                                    cx.active_drag_cursor_style()
-                                                {
-                                                    window.set_window_cursor_style(mouse_cursor);
-                                                }
-                                            } else {
-                                                if let Some(mouse_cursor) = style.mouse_cursor {
-                                                    window.set_cursor_style(mouse_cursor, hitbox);
-                                                }
-                                            }
-
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox, window, cx);
-                                            }
-
-                                            if let Some(area) = self.window_control {
-                                                window
-                                                    .insert_window_control_hitbox(area, hitbox.id);
-                                            }
-
-                                            self.paint_mouse_listeners(
-                                                hitbox,
-                                                element_state,
-                                                window,
-                                                cx,
-                                            );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
-                                        }
-
-                                        self.paint_keyboard_listeners(window, cx);
-
-                                        if window.a11y.is_active() {
-                                            if let Some(global_id) = global_id {
-                                                if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
-                                                    for (action, listener) in
-                                                        self.a11y_action_listeners.drain(..)
+                                                if cx.has_active_drag() {
+                                                    if let Some(mouse_cursor) =
+                                                        cx.active_drag_cursor_style()
                                                     {
-                                                        window.on_a11y_action(
-                                                            node_id, action, listener,
-                                                        );
+                                                        window
+                                                            .set_window_cursor_style(mouse_cursor);
+                                                    }
+                                                } else {
+                                                    if let Some(mouse_cursor) = style.mouse_cursor {
+                                                        window
+                                                            .set_cursor_style(mouse_cursor, hitbox);
+                                                    }
+                                                }
+
+                                                if let Some(group) = self.group.clone() {
+                                                    GroupHitboxes::push(group, hitbox, window, cx);
+                                                }
+
+                                                if let Some(area) = self.window_control {
+                                                    window.insert_window_control_hitbox(
+                                                        area, hitbox.id,
+                                                    );
+                                                }
+
+                                                self.paint_mouse_listeners(
+                                                    hitbox,
+                                                    element_state,
+                                                    window,
+                                                    cx,
+                                                );
+                                                self.paint_scroll_listener(
+                                                    hitbox, &style, window, cx,
+                                                );
+                                            }
+
+                                            self.paint_keyboard_listeners(window, cx);
+
+                                            if window.a11y.is_active() {
+                                                if let Some(global_id) = global_id {
+                                                    if !self.a11y_action_listeners.is_empty() {
+                                                        let node_id = global_id.accesskit_node_id();
+                                                        for (action, listener) in
+                                                            self.a11y_action_listeners.drain(..)
+                                                        {
+                                                            window.on_a11y_action(
+                                                                node_id, action, listener,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
 
-                                        f(&style, window, cx);
+                                            f(&style, window, cx);
 
-                                        if let Some(_hitbox) = hitbox {
-                                            #[cfg(any(feature = "inspector", debug_assertions))]
-                                            window.insert_inspector_hitbox(
-                                                _hitbox.id,
-                                                _inspector_id,
-                                                cx,
-                                            );
+                                            if let Some(_hitbox) = hitbox {
+                                                #[cfg(any(
+                                                    feature = "inspector",
+                                                    debug_assertions
+                                                ))]
+                                                window.insert_inspector_hitbox(
+                                                    _hitbox.id,
+                                                    _inspector_id,
+                                                    cx,
+                                                );
 
-                                            if let Some(group) = self.group.as_ref() {
-                                                GroupHitboxes::pop(group, cx);
+                                                if let Some(group) = self.group.as_ref() {
+                                                    GroupHitboxes::pop(group, cx);
+                                                }
                                             }
-                                        }
-                                    };
-                                    window.with_element_tab_group(tab_group, focus_handle, paint)
-                                },
-                            );
+                                        };
+                                        window.with_element_tab_group(
+                                            tab_group,
+                                            focus_handle,
+                                            paint,
+                                        )
+                                    },
+                                );
+                            });
                         });
-                    });
+                    })
                 });
             },
         );
@@ -3533,10 +3555,7 @@ impl GroupHitboxes {
 
     fn push(name: SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {
         let depth = window.rendered_frame.records.depth();
-        let contains_mouse = hitbox
-            .bounds
-            .intersect(&hitbox.content_mask.bounds)
-            .contains(&window.mouse_position());
+        let contains_mouse = hitbox.is_hit(&window.mouse_position());
         cx.default_global::<Self>()
             .0
             .entry(name)
