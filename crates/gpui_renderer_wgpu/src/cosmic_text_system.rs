@@ -1045,6 +1045,22 @@ impl CosmicTextSystemState {
         let loaded_font = &self.loaded_fonts[params.font_id.0];
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
+        let glyph_id: u16 = params.glyph_id.0.try_into()?;
+
+        #[cfg(not(target_family = "wasm"))]
+        if params.is_emoji
+            && let Some(face) = self.font_system.db().face(loaded_font.font.id())
+            && let Some(image) = crate::color_glyph::render(
+                loaded_font.font.data(),
+                face.index,
+                glyph_id,
+                &loaded_font.coords,
+                pixel_size * params.scale_factor,
+                loaded_font.slanted.then_some(SYNTHETIC_SLANT),
+            )
+        {
+            return Ok(Some(image));
+        }
 
         let subpixel_offset = Vector::new(
             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
@@ -1083,7 +1099,6 @@ impl CosmicTextSystemState {
             renderer.transform(Some(slant()));
         }
 
-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
         Ok(renderer.render(&mut scaler, glyph_id))
     }
 
@@ -1736,11 +1751,14 @@ fn face_info_into_properties(
     }
 }
 
-/// The glyphs swash draws in color: it draws `COLR` version 0 layers but not version 1 paint
-/// graphs (<https://github.com/dfrg/swash/issues/21>), so a glyph with only a paint graph is drawn
+/// The glyphs drawn in color: swash draws `COLR` version 0 layers and `color_glyph` version 1 paint
+/// graphs. The web build leaves `color_glyph` out, so there a glyph with only a paint graph is drawn
 /// from its outline, in the text color.
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
-    colr: ColrSupport::Layers,
+    colr: cfg_select! {
+        target_family = "wasm" => ColrSupport::Layers,
+        _ => ColrSupport::LayersAndPaintGraphs,
+    },
     bitmaps: ColorBitmapSupport::Drawn,
 };
 

@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(not(target_family = "wasm"))]
+mod color_glyph;
 mod cosmic_text_system;
 mod wgpu_atlas;
 mod wgpu_blur;

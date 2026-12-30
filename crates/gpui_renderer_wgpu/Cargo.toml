@@ -57,6 +57,12 @@ wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl",
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_family = "wasm")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
 
+# The painter of COLR version 1 glyphs (`color_glyph.rs`), at the versions that gpui and resvg use.
+# The web draws those glyphs as text.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
