@@ -3,10 +3,11 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, InlineObject, InlineObjectPlacement, InspectorElementId, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom,
-    WhiteSpace, Window, WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
+    Hitbox, HitboxBehavior, InlineObject, InlineObjectFit, InlineObjectPlacement,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign, TextOverflow, TextRun, TextStyle,
+    TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity, WrappedLine, WrappedLineLayout,
+    taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -685,6 +686,34 @@ impl TextMeasure {
         true
     }
 
+    /// The width of the text's longest word, in whole pixels. An inline object made lower with a
+    /// narrower row, a picture, keeps no row wide; one that would lose its words counts whole.
+    fn min_content_width(&self, window: &Window) -> Pixels {
+        let objects = self.inline_objects.iter().map(|object| InlineObject {
+            width: match object.fit {
+                InlineObjectFit::Scale => Pixels::ZERO,
+                InlineObjectFit::Overflow | InlineObjectFit::Narrow => object.width,
+            },
+            ..object.clone()
+        });
+        let lines = window.text_system().shape_text_with_inline_objects(
+            self.text.clone(),
+            self.font_size,
+            &self.runs,
+            None,
+            self.text_style.line_clamp,
+            self.text_style.wrap_options(),
+            &objects.collect::<Vec<_>>(),
+        );
+        lines
+            .log_err()
+            .unwrap_or_default()
+            .iter()
+            .map(|line| line.min_content_width(&line.text, self.text_style.word_break))
+            .fold(Pixels::ZERO, Pixels::max)
+            .ceil()
+    }
+
     /// Measures the text. The size only depends on the measure's inputs and the space
     /// given, never on what was measured before.
     ///
@@ -718,6 +747,15 @@ impl TextMeasure {
         };
         let width = known_dimensions.width.or(available_width);
         let wrap_width = match text_style.white_space {
+            // As narrow as it can be without cutting a word, so a box with a largest width, or a row
+            // with too little room, wraps the text instead of growing to its whole line.
+            WhiteSpace::Normal
+                if known_dimensions.width.is_none()
+                    && available_space.width == crate::AvailableSpace::MinContent
+                    && text_style.text_overflow.is_none() =>
+            {
+                Some(self.min_content_width(window))
+            }
             WhiteSpace::Normal => width,
             WhiteSpace::Nowrap => None,
         };
@@ -1549,9 +1587,50 @@ impl Element for InteractiveText {
 mod tests {
     use super::*;
     use crate::{
-        InlineObjectFit, InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div,
-        point, px, size,
+        InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
     };
+
+    #[crate::test]
+    fn text_is_as_narrow_as_its_longest_word(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let mut layout = |nowrap: bool, text: StyledText| {
+            let layout = text.layout().clone();
+            window.draw(Point::default(), size(px(800.), px(600.)), |_, _| {
+                let label = div().child(text);
+                let label = if nowrap {
+                    label.whitespace_nowrap()
+                } else {
+                    label
+                };
+                let after = div().flex_none().size(px(40.));
+                div().flex().w(px(160.)).child(label).child(after)
+            });
+            layout.bounds().size
+        };
+        let text = "some words that are wider than the box which holds them";
+        let whole = layout(true, StyledText::new(text));
+        assert!(whole.width > px(160.));
+        let wrapped = layout(false, StyledText::new(text));
+        assert_eq!(wrapped.width, px(120.));
+        assert!(wrapped.height > whole.height);
+
+        // A picture takes any width; a chip of words is not cut.
+        for (fit, width) in [
+            (InlineObjectFit::Scale, px(120.)),
+            (InlineObjectFit::Narrow, px(400.)),
+            (InlineObjectFit::Overflow, px(400.)),
+        ] {
+            let object = InlineObject {
+                range: 0..3,
+                width: px(400.),
+                ascent: px(80.),
+                descent: px(20.),
+                fit,
+            };
+            let text = StyledText::new("\u{fffc}").with_inline_objects([object]);
+            assert_eq!(layout(false, text).width, width, "{fit:?}");
+        }
+    }
 
     #[crate::test]
     fn inline_objects_stand_where_the_text_leaves_room(cx: &mut TestAppContext) {

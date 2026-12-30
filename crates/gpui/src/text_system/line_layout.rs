@@ -947,6 +947,20 @@ impl WrappedLineLayout {
             .fold(Pixels::ZERO, Pixels::max)
     }
 
+    /// The width of the widest part of `text`, the line's, that no row prefers to break in: a word,
+    /// mostly. A narrower wrap width cuts it.
+    pub(crate) fn min_content_width(&self, text: &str, word_break: WordBreak) -> Pixels {
+        let text = text_to_wrap(text, self.inline_objects());
+        let in_text_order;
+        let line = if self.unwrapped_layout.is_byte_ordered() {
+            &*self.unwrapped_layout
+        } else {
+            in_text_order = self.unwrapped_layout.in_text_order();
+            &in_text_order
+        };
+        line.min_content_width(&line.wrap_plan(&text, word_break, &mut WrapScratch::default()))
+    }
+
     /// Returns source offsets where adjacent logical clusters occupy different rows.
     ///
     /// A mixed-direction row may contain several disjoint spans of source text.
@@ -1548,7 +1562,10 @@ impl CachedLine {
         let wrap_options = adjustments.wrap_options;
         let plan = self.plan.get_or_init(|| {
             line.wrap_plan(
-                &adjustments.text_to_wrap(text),
+                &text_to_wrap(
+                    text,
+                    adjustments.inline_objects.as_deref().unwrap_or_default(),
+                ),
                 wrap_options.word_break,
                 &mut scratch.borrow_mut(),
             )
@@ -2024,17 +2041,6 @@ impl LineAdjustments {
         });
     }
 
-    /// `text` with letters where its inline objects stand, which hold to the words beside them.
-    fn text_to_wrap<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let mut text = Cow::Borrowed(text);
-        for InlineObject { range, .. } in self.inline_objects.iter().flat_map(|objects| &**objects)
-        {
-            let letters = "a".repeat(range.len());
-            text.to_mut().replace_range(range.clone(), &letters);
-        }
-        text
-    }
-
     /// Adds the next `len` bytes, styled as `run`, and says whether their letters are adjusted
     /// unlike those before.
     pub(super) fn push_run(&mut self, run: &TextRun, len: usize) -> bool {
@@ -2319,6 +2325,16 @@ impl LineAdjustments {
         }
         layout.width += offset;
     }
+}
+
+/// `text` with letters where `objects` stand on it, which hold to the words beside them.
+fn text_to_wrap<'a>(text: &'a str, objects: &[InlineObject]) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(text);
+    for InlineObject { range, .. } in objects {
+        let letters = "a".repeat(range.len());
+        text.to_mut().replace_range(range.clone(), &letters);
+    }
+    text
 }
 
 /// Whether the script of `character` is written right to left: Hebrew, Arabic and what is beside them
