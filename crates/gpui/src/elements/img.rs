@@ -259,7 +259,9 @@ impl Element for Img {
                                     | Length::Auto
                                     | Length::MinContent
                                     | Length::MaxContent
-                                    | Length::FitContent => Length::Definite(image_size.width.into()),
+                                    | Length::FitContent => {
+                                        Length::Definite(image_size.width.into())
+                                    }
                                 };
                             }
 
@@ -277,7 +279,9 @@ impl Element for Img {
                                     | Length::Auto
                                     | Length::MinContent
                                     | Length::MaxContent
-                                    | Length::FitContent => Length::Definite(image_size.height.into()),
+                                    | Length::FitContent => {
+                                        Length::Definite(image_size.height.into())
+                                    }
                                 };
                             }
 

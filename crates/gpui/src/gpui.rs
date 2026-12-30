@@ -308,7 +308,8 @@ pub use spring::{
 };
 pub use style::{
     AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
-    GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
+    GridAutoFlow, GridRepetition, GridTemplate, GridTemplateEntry, GridTemplateMinSize,
+    GridTemplateRefinement, GridTrack, GridTrackBreadth, HighlightStyle, JustifyContent,
     JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
     TextStyle, TextStyleRefinement, TextWrapStyle, Visibility, WhiteSpace, WordBreak,
     combine_highlights,
