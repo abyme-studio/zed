@@ -479,7 +479,10 @@ impl CanvasFont {
             FontStyle::Oblique => "oblique",
         };
         let mut families = Vec::new();
-        if !color && !self.descriptor.family.starts_with('.') {
+        // First, or a fallback family with a monochrome glyph for the emoji draws it.
+        if color {
+            families.push("emoji".to_string());
+        } else if !self.descriptor.family.starts_with('.') {
             families.push(quote_family(&self.descriptor.family));
         }
         if let Some(fallbacks) = &self.descriptor.fallbacks {
@@ -490,16 +493,14 @@ impl CanvasFont {
                     .map(|family| quote_family(family)),
             );
         }
-        families.push(
-            if color {
-                "emoji"
-            } else if self.monospace {
+        if !color {
+            let generic = if self.monospace {
                 "monospace"
             } else {
                 "sans-serif"
-            }
-            .to_owned(),
-        );
+            };
+            families.push(generic.to_string());
+        }
         Ok(format!(
             "{style} {} {font_size}px {}",
             self.descriptor.weight.0,
