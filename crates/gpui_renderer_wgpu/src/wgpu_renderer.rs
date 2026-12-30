@@ -11,7 +11,7 @@ use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{Cell, LazyCell, RefCell};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
@@ -135,18 +135,50 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+/// A pipeline made when it is first drawn with.
+type LazyPipeline = LazyCell<wgpu::RenderPipeline, Box<dyn FnOnce() -> wgpu::RenderPipeline>>;
+
+/// In a browser a pipeline is made by the first frame that draws with it, or between frames by
+/// [`WgpuPipelines::make_next`]: compiling its shaders can hold the page's thread for 10 to 100 ms.
+/// Elsewhere all are made with the renderer.
 struct WgpuPipelines {
-    quads: wgpu::RenderPipeline,
-    opaque_quads: wgpu::RenderPipeline,
-    shadows: wgpu::RenderPipeline,
-    path_tiles: wgpu::RenderPipeline,
-    underlines: wgpu::RenderPipeline,
-    mono_sprites: wgpu::RenderPipeline,
-    subpixel_sprites: Option<wgpu::RenderPipeline>,
-    poly_sprites: wgpu::RenderPipeline,
+    quads: LazyPipeline,
+    opaque_quads: LazyPipeline,
+    shadows: LazyPipeline,
+    path_tiles: LazyPipeline,
+    underlines: LazyPipeline,
+    mono_sprites: LazyPipeline,
+    subpixel_sprites: Option<LazyPipeline>,
+    poly_sprites: LazyPipeline,
+    /// Surfaces are not implemented by this renderer.
     #[allow(dead_code)]
-    surfaces: wgpu::RenderPipeline,
+    surfaces: LazyPipeline,
     premultiplied_alpha: bool,
+    /// How many of those in `drawn` `make_next` has made.
+    made: Cell<usize>,
+}
+
+impl WgpuPipelines {
+    /// The pipelines a frame can draw with, the ones most frames need first.
+    fn drawn(&self) -> impl Iterator<Item = &LazyPipeline> {
+        [&self.quads, &self.opaque_quads]
+            .into_iter()
+            .chain([self.subpixel_sprites.as_ref().unwrap_or(&self.mono_sprites)])
+            .chain([
+                &self.poly_sprites,
+                &self.shadows,
+                &self.path_tiles,
+                &self.underlines,
+            ])
+    }
+
+    /// Makes one more pipeline, unless a frame already did. False when none is left.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    fn make_next(&self) -> bool {
+        let made = self.made.replace(self.made.get() + 1);
+        let next = self.drawn().nth(made);
+        next.map(LazyCell::force).is_some()
+    }
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -858,70 +890,75 @@ impl WgpuRendererCore {
             write_mask: wgpu::ColorWrites::ALL,
         };
 
-        let create_pipeline = |name: &str,
-                               vs_entry: &str,
-                               fs_entry: &str,
-                               globals_layout: &wgpu::BindGroupLayout,
+        let create_pipeline = |name: &'static str,
+                               vs_entry: &'static str,
+                               fs_entry: &'static str,
                                data_layout: &wgpu::BindGroupLayout,
                                texture_layout: Option<&wgpu::BindGroupLayout>,
-                               topology: wgpu::PrimitiveTopology,
-                               color_targets: &[Option<wgpu::ColorTargetState>],
+                               color_target: wgpu::ColorTargetState,
                                depth_write_enabled: bool,
-                               module: &wgpu::ShaderModule| {
-            let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
-            bind_group_layouts.extend(texture_layout.map(Some));
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(&format!("{name}_layout")),
-                bind_group_layouts: &bind_group_layouts,
-                immediate_size: 0,
-            });
+                               module: &wgpu::ShaderModule|
+         -> LazyPipeline {
+            let device = device.clone();
+            let globals_layout = layouts.globals.clone();
+            let data_layout = data_layout.clone();
+            let texture_layout = texture_layout.cloned();
+            let module = module.clone();
+            LazyCell::new(Box::new(move || {
+                let mut bind_group_layouts = vec![Some(&globals_layout), Some(&data_layout)];
+                bind_group_layouts.extend(texture_layout.as_ref().map(Some));
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(&format!("{name}_layout")),
+                        bind_group_layouts: &bind_group_layouts,
+                        immediate_size: 0,
+                    });
 
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs_entry),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs_entry),
-                    targets: color_targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write_enabled),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vs_entry),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(fs_entry),
+                        targets: &[Some(color_target)],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(depth_write_enabled),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            }))
         };
 
         let quads = create_pipeline(
             "quads",
             "vs_quad",
             "fs_quad",
-            &layouts.globals,
             &layouts.instances,
             None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
             &shader_module,
         );
@@ -930,15 +967,13 @@ impl WgpuRendererCore {
             "opaque_quads",
             "vs_opaque_quad",
             "fs_opaque_quad",
-            &layouts.globals,
             &layouts.instances,
             None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
+            wgpu::ColorTargetState {
                 format: surface_format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
-            })],
+            },
             true,
             &shader_module,
         );
@@ -947,11 +982,9 @@ impl WgpuRendererCore {
             "shadows",
             "vs_shadow",
             "fs_shadow",
-            &layouts.globals,
             &layouts.instances,
             None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
             &shader_module,
         );
@@ -960,11 +993,9 @@ impl WgpuRendererCore {
             "path_tiles",
             "vs_path_tile",
             "fs_path_tile",
-            &layouts.globals,
             &layouts.path_tiles,
             None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
             &shader_module,
         );
@@ -973,11 +1004,9 @@ impl WgpuRendererCore {
             "underlines",
             "vs_underline",
             "fs_underline",
-            &layouts.globals,
             &layouts.instances,
             None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
             &shader_module,
         );
@@ -986,11 +1015,9 @@ impl WgpuRendererCore {
             "mono_sprites",
             "vs_mono_sprite",
             "fs_mono_sprite",
-            &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
             &shader_module,
         );
@@ -1013,15 +1040,13 @@ impl WgpuRendererCore {
                 "subpixel_sprites",
                 "vs_mono_sprite",
                 "fs_subpixel_sprite",
-                &layouts.globals,
                 &layouts.instances,
                 Some(&layouts.texture),
-                wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
+                wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(subpixel_blend),
                     write_mask: wgpu::ColorWrites::COLOR,
-                })],
+                },
                 false,
                 subpixel_module,
             ))
@@ -1033,11 +1058,9 @@ impl WgpuRendererCore {
             "poly_sprites",
             "vs_poly_sprite",
             "fs_poly_sprite",
-            &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
             &shader_module,
         );
@@ -1046,16 +1069,14 @@ impl WgpuRendererCore {
             "surfaces",
             "vs_surface",
             "fs_surface",
-            &layouts.globals,
             &layouts.surfaces,
             None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            color_target,
             false,
             &shader_module,
         );
 
-        WgpuPipelines {
+        let pipelines = WgpuPipelines {
             quads,
             opaque_quads,
             shadows,
@@ -1066,7 +1087,13 @@ impl WgpuRendererCore {
             poly_sprites,
             surfaces,
             premultiplied_alpha,
-        }
+            made: Cell::new(0),
+        };
+        #[cfg(not(target_family = "wasm"))]
+        pipelines.drawn().for_each(|pipeline| {
+            LazyCell::force(pipeline);
+        });
+        pipelines
     }
 }
 
@@ -2411,6 +2438,14 @@ impl WgpuRenderer {
     /// Returns true if the GPU device was lost and recovery is needed.
     pub fn device_lost(&self) -> bool {
         self.device_errors.device_lost()
+    }
+
+    /// Makes one pipeline that no frame has drawn with yet, so that the first frame to need it does
+    /// not wait for it. False when none is left.
+    #[cfg(target_family = "wasm")]
+    pub fn make_next_pipeline(&self) -> bool {
+        self.core()
+            .is_some_and(|core| core.resources.pipelines.make_next())
     }
 
     /// Returns true if a redraw is needed because GPU state was cleared.

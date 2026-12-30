@@ -1,3 +1,4 @@
+use crate::dispatcher::when_idle;
 use crate::display::WebDisplay;
 use crate::event_translation::TouchIds;
 use crate::events::{ClickState, EventListenerHandle, WebEventListeners, is_mac_platform};
@@ -85,6 +86,8 @@ pub(crate) struct WebWindowInner {
     pending_physical_size: Cell<Option<(u32, u32)>>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
+    /// Whether the renderer has pipelines no frame has drawn with, to be made once one is shown.
+    pipelines_to_make: Cell<bool>,
 }
 
 pub struct WebWindow {
@@ -224,6 +227,7 @@ impl WebWindow {
             pending_physical_size: Cell::new(None),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
+            pipelines_to_make: Cell::new(true),
         });
 
         let raf_closure = inner.create_raf_closure();
@@ -488,6 +492,18 @@ impl WebWindowInner {
             self.raf_id
                 .set(self.browser_window.request_animation_frame(func).ok());
         }
+    }
+
+    /// Makes the pipelines no frame has drawn with, one each time the browser is idle.
+    fn make_pipelines_when_idle(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        when_idle(&self.browser_window, move || {
+            if let Some(this) = this.upgrade()
+                && this.state.borrow().renderer.make_next_pipeline()
+            {
+                this.make_pipelines_when_idle();
+            }
+        });
     }
 
     fn observe_canvas(&self, observer: &web_sys::ResizeObserver) {
@@ -920,6 +936,7 @@ impl PlatformWindow for WebWindow {
         state
             .renderer
             .update_transparency(background != WindowBackgroundAppearance::Opaque);
+        self.inner.pipelines_to_make.set(true);
     }
 
     fn minimize(&self) {
@@ -1021,6 +1038,9 @@ impl PlatformWindow for WebWindow {
         }
 
         if self.inner.state.borrow_mut().renderer.draw(scene) {
+            if self.inner.pipelines_to_make.take() {
+                self.inner.make_pipelines_when_idle();
+            }
             gpui::DrawOutcome::Presented
         } else {
             gpui::DrawOutcome::Failed
