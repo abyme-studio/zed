@@ -4,7 +4,6 @@ use core_foundation::{
     attributed_string::CFMutableAttributedString,
     base::{CFRange, CFType, TCFType},
     data::CFData,
-    number::CFNumber,
     string::CFString,
 };
 use core_foundation_sys::{
@@ -20,10 +19,7 @@ use core_graphics::{
 use core_text::{
     font::{CTFont, CTFontNameSpecifier},
     font_collection::CTFontCollectionRef,
-    font_descriptor::{
-        CTFontDescriptor, kCTFontOrientationDefault, kCTFontSlantTrait, kCTFontSymbolicTrait,
-        kCTFontWeightTrait, kCTFontWidthTrait,
-    },
+    font_descriptor::{CTFontDescriptor, kCTFontOrientationDefault},
     line::CTLine,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
 };
@@ -53,6 +49,7 @@ use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
 
 #[cfg(target_os = "macos")]
 use {
+    core_foundation::number::CFNumber,
     gpui::{Hsla, Rgba},
     std::sync::OnceLock,
 };
@@ -274,7 +271,10 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].font.properties())
+                .map(|font_id| {
+                    let font = lock.fonts[font_id.0].font.native_font();
+                    lenient_font_traits::properties(&font.all_traits()).unwrap_or_default()
+                })
                 .collect::<SmallVec<[_; 4]>>();
 
             // Oblique is the upright face slanted, even in a family with an italic one.
@@ -506,28 +506,7 @@ impl AppleTextSystemState {
                 }
             }
 
-            // We've seen a number of panics in production caused by calling font.properties()
-            // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
-            // and to try and identify the incalcitrant font.
-            let traits = native_font.all_traits();
-            if unsafe {
-                !(traits
-                    .get(kCTFontSymbolicTrait)
-                    .downcast::<CFNumber>()
-                    .is_some()
-                    && traits
-                        .get(kCTFontWidthTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontWeightTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontSlantTrait)
-                        .downcast::<CFNumber>()
-                        .is_some())
-            } {
+            if lenient_font_traits::properties(&native_font.all_traits()).is_none() {
                 log::error!(
                     "Failed to read traits for font {full_name:?} (PostScript name {postscript_name:?})"
                 );
@@ -1149,6 +1128,158 @@ fn fontkit_style(style: FontStyle) -> FontkitStyle {
         FontStyle::Normal => FontkitStyle::Normal,
         FontStyle::Italic => FontkitStyle::Italic,
         FontStyle::Oblique => FontkitStyle::Oblique,
+    }
+}
+
+// A font's traits as font-kit's `Font::properties` reads them, without its panics: it unwraps each
+// as a `CFNumber`, and iOS stores a zero weight, width or slant as `kCFBooleanFalse`. The weights
+// are font-kit's, which keeps them private.
+mod lenient_font_traits {
+    use core_foundation::{boolean::CFBoolean, number::CFNumber, string::CFStringRef};
+    use core_text::font_descriptor::{
+        CTFontTraits, SymbolicTraitAccessors, kCTFontSlantTrait, kCTFontSymbolicTrait,
+        kCTFontWeightTrait, kCTFontWidthTrait,
+    };
+    use font_kit::properties::{Properties, Stretch, Style, Weight};
+
+    /// Core Text's weights for the CSS ones from 100 to 900.
+    const WEIGHTS: [f32; 9] = [-0.7, -0.5, -0.23, 0.0, 0.2, 0.3, 0.4, 0.6, 0.8];
+    /// The CSS widths for Core Text's from -1.0 to 1.0.
+    const STRETCHES: [Stretch; 9] = [
+        Stretch::ULTRA_CONDENSED,
+        Stretch::EXTRA_CONDENSED,
+        Stretch::CONDENSED,
+        Stretch::SEMI_CONDENSED,
+        Stretch::NORMAL,
+        Stretch::SEMI_EXPANDED,
+        Stretch::EXPANDED,
+        Stretch::EXTRA_EXPANDED,
+        Stretch::ULTRA_EXPANDED,
+    ];
+
+    /// `None` for a font whose symbolic traits can't be read.
+    pub(super) fn properties(traits: &CTFontTraits) -> Option<Properties> {
+        // SAFETY: the keys are immutable string constants Core Text exports.
+        let (symbolic, weight, width, slant) = unsafe {
+            (
+                traits
+                    .find(kCTFontSymbolicTrait)?
+                    .downcast::<CFNumber>()?
+                    .to_i64()? as u32,
+                number(traits, kCTFontWeightTrait),
+                number(traits, kCTFontWidthTrait),
+                number(traits, kCTFontSlantTrait),
+            )
+        };
+        let style = if symbolic.is_italic() {
+            Style::Italic
+        } else if slant > 0.0 {
+            Style::Oblique
+        } else {
+            Style::Normal
+        };
+        Some(Properties {
+            style,
+            weight: css_weight(weight),
+            stretch: css_stretch(width),
+        })
+    }
+
+    /// The trait's number, or zero for one that is missing or a `CFBoolean`.
+    fn number(traits: &CTFontTraits, key: CFStringRef) -> f32 {
+        let Some(value) = traits.find(key) else {
+            return 0.0;
+        };
+        if let Some(number) = value.downcast::<CFNumber>() {
+            return number.to_f64().unwrap_or(0.0) as f32;
+        }
+        if value.downcast::<CFBoolean>().is_none() {
+            log::warn!("a font trait is neither a number nor a boolean");
+        }
+        0.0
+    }
+
+    fn css_weight(weight: f32) -> Weight {
+        let above = WEIGHTS.partition_point(|step| *step < weight);
+        let index = match (
+            above.checked_sub(1).map(|below| WEIGHTS[below]),
+            WEIGHTS.get(above),
+        ) {
+            (Some(below), Some(above_weight)) => {
+                (above - 1) as f32 + (weight - below) / (above_weight - below)
+            }
+            _ => above as f32,
+        };
+        Weight(index * 100.0 + 100.0)
+    }
+
+    fn css_stretch(width: f32) -> Stretch {
+        let index = (width.clamp(-1.0, 1.0) + 1.0) * 4.0;
+        let (below, above) = (
+            STRETCHES[index.floor() as usize].0,
+            STRETCHES[index.ceil() as usize].0,
+        );
+        Stretch(below + (above - below) * index.fract())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use core_foundation::{
+            base::{CFType, TCFType},
+            string::CFString,
+        };
+
+        #[test]
+        fn a_zero_stored_as_a_boolean_is_read_as_a_number_is() {
+            let traits = |zero: CFType| {
+                // SAFETY: the keys are immutable string constants Core Text exports.
+                let [symbolic, weight, width, slant] = unsafe {
+                    [
+                        kCTFontSymbolicTrait,
+                        kCTFontWeightTrait,
+                        kCTFontWidthTrait,
+                        kCTFontSlantTrait,
+                    ]
+                    .map(|key| CFString::wrap_under_get_rule(key))
+                };
+                CTFontTraits::from_CFType_pairs(&[
+                    (symbolic, CFNumber::from(0i64).as_CFType()),
+                    (weight, zero.clone()),
+                    (width, zero.clone()),
+                    (slant, zero),
+                ])
+            };
+            for zero in [
+                CFNumber::from(0.0f64).as_CFType(),
+                CFBoolean::false_value().as_CFType(),
+            ] {
+                assert_eq!(
+                    properties(&traits(zero)),
+                    Some(Properties {
+                        style: Style::Normal,
+                        weight: Weight::NORMAL,
+                        stretch: Stretch::NORMAL,
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn installed_faces_are_read_as_font_kit_reads_them() {
+            let family = font_kit::source::SystemSource::new()
+                .select_family_by_name("Helvetica Neue")
+                .expect("a family macOS and iOS come with");
+            for face in family.fonts() {
+                let face = face.load().expect("an installed face");
+                assert_eq!(
+                    properties(&face.native_font().all_traits()),
+                    Some(face.properties()),
+                    "{}",
+                    face.full_name()
+                );
+            }
+        }
     }
 }
 
