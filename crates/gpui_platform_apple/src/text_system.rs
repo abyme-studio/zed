@@ -936,7 +936,20 @@ impl AppleTextSystemState {
                 let name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
                 let is_last_resort = self.missing_glyph_sink.is_some()
                     && name.as_deref() == Some(LAST_RESORT_POSTSCRIPT_NAME);
-                (self.id_for_native_font(font, name), is_last_resort)
+                let mut font_id = self.id_for_native_font(font, name);
+                // The face a slanted one falls back to is slanted too, as a browser does. An emoji
+                // stands upright.
+                if font_runs
+                    .get(source)
+                    .is_some_and(|run| self.fonts[run.font_id.0].slanted)
+                    && !run
+                        .glyphs()
+                        .first()
+                        .is_some_and(|&glyph| self.is_color_glyph(font_id, GlyphId(glyph.into())))
+                {
+                    font_id = self.slanted(font_id);
+                }
+                (font_id, is_last_resort)
             };
 
             let glyphs = match runs.last_mut() {
@@ -1331,8 +1344,8 @@ mod tests {
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
     use gpui::{
-        DevicePixels, FontFallbacks, FontRun, FontWeight, PlatformTextSystem, RenderGlyphParams,
-        font, point, px,
+        DevicePixels, FontFallbacks, FontId, FontRun, FontStyle, FontWeight, PlatformTextSystem,
+        RenderGlyphParams, font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
 
@@ -1378,6 +1391,34 @@ mod tests {
         assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
         assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
         assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    #[test]
+    fn test_a_face_an_oblique_falls_back_to_is_slanted() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            ))])
+            .unwrap();
+        let upright = fonts.font_id(&font("Lilex")).unwrap();
+        let mut oblique = font("Lilex");
+        oblique.style = FontStyle::Oblique;
+        let oblique = fonts.font_id(&oblique).unwrap();
+
+        let font_of = |font_id, text: &str| {
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+            };
+            fonts.layout_line(text, px(16.), &[run]).runs[0].font_id
+        };
+        let is_slanted = |font_id: FontId| fonts.state.read().fonts[font_id.0].slanted;
+
+        assert_eq!(font_of(oblique, "word"), oblique);
+        assert!(!is_slanted(font_of(upright, "漢")));
+        assert!(is_slanted(font_of(oblique, "漢")));
+        assert_eq!(font_of(oblique, "😀"), font_of(upright, "😀"));
     }
 
     #[test]
