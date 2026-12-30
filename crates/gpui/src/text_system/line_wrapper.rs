@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, WordBreak, px};
 use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -12,6 +12,13 @@ pub enum TruncateFrom {
     End,
     /// Truncate text from the middle, preserving the start and end.
     Middle,
+}
+
+/// How a paragraph's text breaks into rows, besides the width it wraps to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WrapOptions {
+    /// Where a row may break.
+    pub word_break: WordBreak,
 }
 
 /// Controls how soft-wrapped continuation lines are indented.

@@ -950,12 +950,33 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_with_options(
+            text,
+            font_size,
+            runs,
+            wrap_width,
+            line_clamp,
+            WrapOptions::default(),
+        )
+    }
+
+    /// Shape a multi line string of text whose rows break as `wrap_options` says.
+    /// See [`Self::shape_text`].
+    pub fn shape_text_with_options(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        wrap_options: WrapOptions,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         if line_clamp == Some(0) {
             return Ok(SmallVec::new());
         }
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
-        let mut adjustments = LineAdjustments::default();
+        let mut adjustments = LineAdjustments::new(wrap_options);
 
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;

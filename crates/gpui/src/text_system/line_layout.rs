@@ -1,6 +1,6 @@
 use crate::{
     FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, TextRun,
-    point, px,
+    WordBreak, WrapOptions, point, px,
 };
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
@@ -449,11 +449,16 @@ impl LineLayout {
         max_lines: Option<usize>,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
-        let plan = self.wrap_plan(text, scratch);
+        let plan = self.wrap_plan(text, WordBreak::Normal, scratch);
         self.wrap(&plan, wrap_width, max_lines).boundaries
     }
 
-    fn wrap_plan(&self, text: &str, scratch: &mut WrapScratch) -> Box<[Break]> {
+    fn wrap_plan(
+        &self,
+        text: &str,
+        word_break: WordBreak,
+        scratch: &mut WrapScratch,
+    ) -> Box<[Break]> {
         let WrapScratch {
             cluster_starts,
             break_indices,
@@ -490,6 +495,10 @@ impl LineLayout {
             let byte = text.as_bytes()[index];
             if byte == b' ' {
                 plan.push(Break::Space);
+                continue;
+            }
+            if word_break == WordBreak::BreakAll {
+                plan.push(Break::Preferred);
                 continue;
             }
             let mut choice = Break::Emergency;
@@ -1113,6 +1122,7 @@ impl CachedLine {
         text: &str,
         width: Pixels,
         max_lines: Option<usize>,
+        wrap_options: WrapOptions,
         scratch: &RefCell<WrapScratch>,
     ) -> WrappedRows {
         let line = &self.layout;
@@ -1126,9 +1136,9 @@ impl CachedLine {
         {
             return WrappedRows::default();
         }
-        let plan = self
-            .plan
-            .get_or_init(|| line.wrap_plan(text, &mut scratch.borrow_mut()));
+        let plan = self.plan.get_or_init(|| {
+            line.wrap_plan(text, wrap_options.word_break, &mut scratch.borrow_mut())
+        });
         line.wrap(plan, width, max_lines)
     }
 }
@@ -1329,7 +1339,13 @@ impl LineLayoutCache {
                         boundaries,
                         hanging_widths,
                     } = wrap_width.map_or_else(WrappedRows::default, |width| {
-                        line.wrap_boundaries(&text, width, max_lines, &self.wrap_scratch)
+                        line.wrap_boundaries(
+                            &text,
+                            width,
+                            max_lines,
+                            adjustments.wrap_options,
+                            &self.wrap_scratch,
+                        )
                     });
                     Arc::new(WrappedLineLayout {
                         unwrapped_layout: line.layout.clone(),
@@ -1521,6 +1537,7 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
 pub(super) struct LineAdjustments {
     /// Covers the line.
     letters: SmallVec<[LetterRun; 1]>,
+    wrap_options: WrapOptions,
 }
 
 /// A stretch of text whose letters are adjusted alike.
@@ -1533,8 +1550,19 @@ struct LetterRun {
 }
 
 impl LineAdjustments {
+    pub(super) fn new(wrap_options: WrapOptions) -> Self {
+        Self {
+            letters: SmallVec::new(),
+            wrap_options,
+        }
+    }
+
+    /// Readies it for the paragraph's next line.
     pub(super) fn clear(&mut self) {
-        let Self { letters } = self;
+        let Self {
+            letters,
+            wrap_options: _,
+        } = self;
         letters.clear();
     }
 
@@ -2140,7 +2168,7 @@ mod tests {
         );
         layout.width = px(indices.len() as f32 * 10.);
         layout.len = text.len();
-        let plan = layout.wrap_plan(text, &mut WrapScratch::default());
+        let plan = layout.wrap_plan(text, WordBreak::Normal, &mut WrapScratch::default());
         let rows = layout.wrap(&plan, px(width), limit);
         WrappedLineLayout {
             unwrapped_layout: Arc::new(layout),
@@ -2877,6 +2905,49 @@ mod tests {
             .map(|(ix, x)| x + px(3.) * ix)
             .collect_vec();
         assert_eq!(glyph_xs(&wide), moved);
+    }
+
+    /// Lays `text` out in a font of one width, `columns` letters wide, and answers where its rows start.
+    fn shaped_row_starts(
+        text_system: &WindowTextSystem,
+        text: &'static str,
+        columns: f32,
+        line_clamp: Option<usize>,
+        wrap_options: WrapOptions,
+    ) -> Vec<usize> {
+        let run = |len| TextRun {
+            len,
+            font: font(".ZedMono"),
+            ..Default::default()
+        };
+        let em = text_system
+            .shape_line("m".into(), px(10.), &[run(1)], None)
+            .width;
+        let lines = text_system
+            .shape_text_with_options(
+                text.into(),
+                px(10.),
+                &[run(text.len())],
+                Some(em * columns),
+                line_clamp,
+                wrap_options,
+            )
+            .unwrap();
+        lines[0].layout.source_breaks().collect()
+    }
+
+    #[test]
+    fn break_all_fills_a_row_and_keys_the_cache() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let starts = |word_break| {
+            let options = WrapOptions { word_break };
+            shaped_row_starts(&text_system, "ab cdefgh", 5., None, options)
+        };
+        // Normal moves the word to the next row, then breaks it where it overflows.
+        assert_eq!(starts(WordBreak::Normal), [3, 8]);
+        assert_eq!(starts(WordBreak::BreakAll), [5]);
+        assert_eq!(starts(WordBreak::Normal), [3, 8]);
     }
 
     #[test]

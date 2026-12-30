@@ -3,7 +3,7 @@ use crate::{
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
     GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
     SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
-    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, WordBreak, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -108,6 +108,13 @@ pub trait Styled: Sized {
     /// [Docs](https://tailwindcss.com/docs/whitespace#nowrap)
     fn whitespace_nowrap(mut self) -> Self {
         self.text_style().white_space = Some(WhiteSpace::Nowrap);
+        self
+    }
+
+    /// Lets a wrapped line break between any two graphemes, as CSS `word-break: break-all`.
+    /// [Docs](https://tailwindcss.com/docs/word-break#break-all)
+    fn break_all(mut self) -> Self {
+        self.text_style().word_break = Some(WordBreak::BreakAll);
         self
     }
 

@@ -309,7 +309,7 @@ pub use style::{
     AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
     GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
     JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
-    TextStyle, TextStyleRefinement, Visibility, WhiteSpace, combine_highlights,
+    TextStyle, TextStyleRefinement, Visibility, WhiteSpace, WordBreak, combine_highlights,
 };
 pub use styled::Styled;
 #[cfg(all(any(feature = "inspector", debug_assertions), not(rust_analyzer)))]
@@ -335,9 +335,9 @@ pub use text_system::{
     MissingGlyphSink, PlacedLine, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
     ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, StrikethroughStyle,
     StrikethroughStyleRefinement, TextAlign, TextRun, TextSystem, TruncateFrom, UnderlineStyle,
-    UnderlineStyleRefinement, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine,
-    WrappedLineLayout, font, font_name_with_fallbacks, font_name_with_fallbacks_shared,
-    underline_y_offset,
+    UnderlineStyleRefinement, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrapOptions,
+    WrappedLine, WrappedLineLayout, font, font_name_with_fallbacks,
+    font_name_with_fallbacks_shared, underline_y_offset,
 };
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
