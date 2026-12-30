@@ -9,6 +9,7 @@
 //! The window is backed by a UIWindow containing a UIViewController
 //! whose view hosts a CAMetalLayer.
 
+use super::a11y::Accessibility;
 use super::events::*;
 use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
@@ -253,6 +254,7 @@ pub(crate) struct IosWindowState {
     view: Retained<MetalView>,
     /// The hidden text input view for keyboard input
     text_input_view: Retained<TextInputView>,
+    accessibility: Accessibility,
     /// Current bounds in pixels
     bounds: Cell<Bounds<Pixels>>,
     /// Scale factor
@@ -444,6 +446,7 @@ impl IosWindow {
             view_controller,
             view,
             text_input_view,
+            accessibility: Accessibility::default(),
             bounds: Cell::new(screen_bounds),
             scale_factor: Cell::new(scale_factor),
             input_handler: CallbackSlot::default(),
@@ -900,6 +903,14 @@ impl HasDisplayHandle for IosWindow {
 }
 
 impl PlatformWindow for IosWindow {
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        self.accessibility.init(&self.view, callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.accessibility.update(tree_update);
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.bounds.get()
     }
