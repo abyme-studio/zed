@@ -15,10 +15,11 @@ use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
     DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowInsets, WindowParams, WindowVisibility, px, size,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PointerInfo,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams, WindowVisibility, px,
+    size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -282,6 +283,8 @@ pub(crate) struct IosWindowState {
     keyboard_height: Cell<f32>,
     /// Current mouse position (from touch)
     mouse_position: Cell<Point<Pixels>>,
+    /// The pointer behind the last touch.
+    pointer: Cell<Option<PointerInfo>>,
     /// Current modifiers
     modifiers: Cell<Modifiers>,
     renderer: Mutex<MetalRenderer>,
@@ -440,6 +443,7 @@ impl IosWindow {
             back_gesture_start: Cell::new(None),
             keyboard_height: Cell::new(0.),
             mouse_position: Cell::new(Point::default()),
+            pointer: Cell::new(None),
             modifiers: Cell::new(Modifiers::default()),
             renderer: Mutex::new(renderer),
         };
@@ -519,16 +523,11 @@ impl IosWindowState {
     }
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
-    fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
-        // Only the newest sample is delivered; UIKit's coalesced samples are
-        // not replayed.
+    fn handle_touch(&self, touch: &UITouch, ui_event: Option<&UIEvent>) {
         let id = touch_id(touch);
-        self.handle_touch_sample(touch, id);
-    }
-
-    fn handle_touch_sample(&self, touch: &UITouch, id: TouchId) {
         let position = touch_location_in_view(touch, &self.view);
         self.mouse_position.set(position);
+        self.pointer.set(Some(touch_pointer(touch, &self.view)));
 
         let event = TouchEvent {
             id,
@@ -537,8 +536,10 @@ impl IosWindowState {
             predicted_position: None,
             force: touch_force(touch),
             timestamp: touch_sampled_at(touch),
-            tilt: None,
-            coalesced: Vec::new(),
+            tilt: touch_tilt(touch, &self.view),
+            // Only the newest sample is an event. The ones before it ride along, for a listener
+            // that draws.
+            coalesced: touch_samples(touch, ui_event, &self.view),
         };
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
@@ -881,6 +882,10 @@ impl PlatformWindow for IosWindow {
 
     fn mouse_position(&self) -> Point<Pixels> {
         self.mouse_position.get()
+    }
+
+    fn pointer(&self) -> Option<PointerInfo> {
+        self.pointer.get()
     }
 
     fn modifiers(&self) -> Modifiers {

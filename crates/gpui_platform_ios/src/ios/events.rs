@@ -3,14 +3,14 @@
 use std::time::Duration;
 
 use gpui::{
-    BackGestureEvent, BackGesturePhase, Instant, Modifiers, Pixels, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
+    BackGestureEvent, BackGesturePhase, Instant, Modifiers, PenTilt, Pixels, Point, PointerInfo,
+    PointerKind, ScrollDelta, ScrollEvent, ScrollSource, TouchId, TouchPhase, TouchSample, px,
 };
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::NSProcessInfo;
 use objc2_ui_kit::{
-    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
-    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
+    UIEvent, UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
+    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
 };
 
 /// A release faster than this, in points per second toward going back, commits
@@ -134,6 +134,56 @@ pub(super) fn touch_sampled_at(touch: &UITouch) -> Option<Instant> {
     let age = NSProcessInfo::processInfo().systemUptime() - touch.timestamp();
     let age = Duration::try_from_secs_f64(age.max(0.)).ok()?;
     Instant::now().checked_sub(age)
+}
+
+/// The pointer behind a touch: Apple Pencil is a pen, a trackpad or mouse a mouse, anything else a
+/// finger, whose contact is a circle of UIKit's major radius.
+pub(super) fn touch_pointer(touch: &UITouch, view: &UIView) -> PointerInfo {
+    let kind = match touch.r#type() {
+        UITouchType::Pencil => PointerKind::Pen,
+        UITouchType::IndirectPointer => PointerKind::Mouse,
+        _ => PointerKind::Touch,
+    };
+    let diameter = match kind {
+        PointerKind::Touch => (touch.majorRadius() * 2.) as f32,
+        PointerKind::Mouse | PointerKind::Pen => 0.,
+    };
+    PointerInfo {
+        kind,
+        id: touch_id(touch).0,
+        width: diameter,
+        height: diameter,
+        pressure: touch_force(touch),
+        tilt: touch_tilt(touch, view),
+    }
+}
+
+/// A Pencil's tilt; `None` for a finger. UIKit measures both angles as [`PenTilt`] does.
+pub(super) fn touch_tilt(touch: &UITouch, view: &UIView) -> Option<PenTilt> {
+    (touch.r#type() == UITouchType::Pencil).then(|| PenTilt {
+        altitude: touch.altitudeAngle() as f32,
+        azimuth: touch.azimuthAngleInView(Some(view)) as f32,
+    })
+}
+
+/// The samples UIKit took of `touch` since its last delivery, `touch` itself last: up to 240 a
+/// second of a Pencil. Empty when UIKit has none.
+pub(super) fn touch_samples(
+    touch: &UITouch,
+    event: Option<&UIEvent>,
+    view: &UIView,
+) -> Vec<TouchSample> {
+    let Some(samples) = event.and_then(|event| event.coalescedTouchesForTouch(touch)) else {
+        return Vec::new();
+    };
+    samples
+        .iter()
+        .map(|sample| TouchSample {
+            position: touch_location_in_view(&sample, view),
+            force: touch_force(&sample),
+            tilt: touch_tilt(&sample, view),
+        })
+        .collect()
 }
 
 pub(super) fn touch_force(touch: &UITouch) -> Option<f32> {
