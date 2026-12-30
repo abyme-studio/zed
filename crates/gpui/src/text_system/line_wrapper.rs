@@ -503,10 +503,27 @@ impl LineWrapper {
         }
     }
 
-    /// The byte offsets in `text` at which a line break is allowed.
+    /// The byte offsets in `text` at which a line break is allowed: where UAX #14 allows one, but
+    /// between ASCII characters where a browser does.
     pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> {
-        icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
-            .segment_str(text)
+        let mut unicode_breaks =
+            icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+                .segment_str(text)
+                .peekable();
+        let mut before = (None, None);
+        text.char_indices()
+            .map(|(index, character)| (index, Some(character)))
+            .chain(iter::once((text.len(), None)))
+            .filter_map(move |(index, after)| {
+                let is_unicode_break = unicode_breaks.next_if_eq(&index).is_some();
+                let is_break = before
+                    .1
+                    .zip(after)
+                    .and_then(|(last, after)| ascii_break(before.0, last, after))
+                    .unwrap_or(is_unicode_break);
+                before = (before.1, after);
+                is_break.then_some(index)
+            })
     }
 
     #[inline(always)]
@@ -706,6 +723,26 @@ impl Boundary {
     }
 }
 
+/// Whether a line may break between two ASCII characters, as Chromium's `LineBreakData::FillAscii`
+/// and `ShouldBreakFast` have it. `None` leaves it to UAX #14, which never breaks "GPL-3.0" after its
+/// hyphen and always breaks a path after a slash.
+fn ascii_break(before_last: Option<char>, last: char, after: char) -> Option<bool> {
+    if !after.is_ascii_graphic() || !(last == ' ' || last.is_ascii_graphic()) {
+        return None;
+    }
+    Some(match (last, after) {
+        (' ', _) => true,
+        // A minus sign holds to its number; a hyphen in "2020-12-24" does not.
+        ('-', '0'..='9') => before_last.is_some_and(|before| before.is_ascii_alphanumeric()),
+        (_, '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}') => false,
+        ('-', after) => after != '$',
+        ('?', after) => !matches!(after, '"' | '\''),
+        ('$' | '\'' | '(' | '/' | '<' | '@' | '[' | '^' | '_' | '`' | '{', _) => false,
+        (last, _) if last.is_ascii_alphanumeric() => false,
+        (_, after) => matches!(after, '(' | '<' | '[' | '{'),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +754,39 @@ mod tests {
     use crate::{TextRun, WrapBoundary};
     use itertools::Itertools as _;
     use proptest::prelude::*;
+
+    #[test]
+    fn breaks_ascii_where_a_browser_does() {
+        let parts = |text: &str| {
+            let mut start = 0;
+            LineWrapper::break_indices(text)
+                .filter(|index| *index > 0)
+                .map(|index| text[std::mem::replace(&mut start, index)..index].to_string())
+                .collect::<Vec<_>>()
+        };
+        for (text, expected) in [
+            (
+                "Apache-2.0 or GPL-3",
+                &["Apache-", "2.0 ", "or ", "GPL-", "3"][..],
+            ),
+            ("2020-12-24", &["2020-", "12-", "24"]),
+            (
+                "-1 (-2) a -3 --4",
+                &["-1 ", "(-2) ", "a ", "-3 ", "-", "-4"],
+            ),
+            ("web/cells/src a/ b", &["web/cells/src ", "a/ ", "b"]),
+            ("https://a.b/c?d=e&f", &["https://a.b/c?", "d=e&f"]),
+            (
+                "why?\" f(x) g()[0] -$5",
+                &["why?\" ", "f(x) ", "g()", "[0] ", "-$5"],
+            ),
+            ("a !b", &["a ", "!b"]),
+            // Beyond ASCII UAX #14 decides.
+            ("日本-語 née", &["日", "本-", "語 ", "née"]),
+        ] {
+            assert_eq!(parts(text), expected, "{text}");
+        }
+    }
 
     #[test]
     fn font_installation_evicts_idle_widths_and_rejects_late_returns() {
@@ -1327,7 +1397,8 @@ mod tests {
         let mut wrapper = build_wrapper();
         for (text, fitting_prefix, expected_index) in [
             ("aaa required!", "aaa required", 4),
-            ("aaa foo/bar", "aaa foo/", 8),
+            ("aaa foo/bar", "aaa foo/", 4),
+            ("aaa foo-3", "aaa foo-", 8),
             ("aaa (hello)", "aaa (hello", 4),
             ("aaa αβγδε", "aaa αβγδ", 4),
             ("aaa a\u{a0}b", "aaa a\u{a0}", 4),
