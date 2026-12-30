@@ -1,10 +1,12 @@
 use anyhow::anyhow;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
-    attributed_string::CFMutableAttributedString,
-    base::{CFRange, CFType, TCFType},
+    attributed_string::{CFAttributedStringRef, CFMutableAttributedString},
+    base::{CFRange, CFType, CFTypeRef, TCFType},
+    boolean::CFBoolean,
     data::CFData,
-    string::CFString,
+    dictionary::{CFDictionary, CFDictionaryRef},
+    string::{CFString, CFStringRef},
 };
 use core_foundation_sys::{
     base::{CFIndex, kCFAllocatorDefault},
@@ -20,7 +22,7 @@ use core_text::{
     font::{CTFont, CTFontNameSpecifier},
     font_collection::CTFontCollectionRef,
     font_descriptor::{CTFontDescriptor, kCTFontOrientationDefault},
-    line::CTLine,
+    line::{CTLine, CTLineRef},
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
 };
 use font_kit::{
@@ -907,7 +909,7 @@ impl AppleTextSystemState {
             }
         }
         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
-        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        let line = shape_line(&string, text);
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
@@ -1018,6 +1020,60 @@ impl AppleTextSystemState {
             len: text.len(),
         }
     }
+}
+
+/// The most letters past Cyrillic in a line that is laid out unbounded.
+const UNBOUNDED_LETTERS: usize = 5_000;
+
+/// `string`, which holds `text`, as one line.
+///
+/// `CTLineCreateWithAttributedString` leaves out kerning once a line is some ten thousand
+/// characters long, so a paragraph would grow wider as it passes that. Unbounded, a right-to-left
+/// line takes the square of its length, 26 s for 100,000 letters of Arabic, and Hindi, Thai and
+/// emoji several times as long as bounded: a line with many such letters is left as Core Text
+/// bounds it.
+fn shape_line(string: &CFMutableAttributedString, text: &str) -> CTLine {
+    unsafe extern "C" {
+        static kCTTypesetterOptionAllowUnboundedLayout: CFStringRef;
+        fn CTTypesetterCreateWithAttributedStringAndOptions(
+            string: CFAttributedStringRef,
+            options: CFDictionaryRef,
+        ) -> CFTypeRef;
+        fn CTTypesetterCreateLine(typesetter: CFTypeRef, range: CFRange) -> CTLineRef;
+    }
+
+    if !is_laid_out_unbounded(text) {
+        return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+    }
+    // SAFETY: the option is an immutable string constant Core Text exports, and the string and the
+    // options outlive the calls. The typesetter is checked for null and released once, as is the
+    // line, which `CTTypesetterCreateLine` never answers with null.
+    unsafe {
+        let options = CFDictionary::from_CFType_pairs(&[(
+            CFString::wrap_under_get_rule(kCTTypesetterOptionAllowUnboundedLayout),
+            CFBoolean::true_value(),
+        )]);
+        let typesetter = CTTypesetterCreateWithAttributedStringAndOptions(
+            string.as_concrete_TypeRef() as CFAttributedStringRef,
+            options.as_concrete_TypeRef(),
+        );
+        if typesetter.is_null() {
+            return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        }
+        let typesetter = CFType::wrap_under_create_rule(typesetter);
+        // An empty range is the whole string.
+        let line = CTTypesetterCreateLine(typesetter.as_CFTypeRef(), CFRange::init(0, 0));
+        CTLine::wrap_under_create_rule(line)
+    }
+}
+
+fn is_laid_out_unbounded(text: &str) -> bool {
+    text.len() <= UNBOUNDED_LETTERS
+        || text
+            .chars()
+            .filter(|letter| *letter >= '\u{590}')
+            .nth(UNBOUNDED_LETTERS)
+            .is_none()
 }
 
 /// The font Core Text falls back to once no other font covers a character. It draws a placeholder
@@ -1339,7 +1395,7 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_SIZED_FONTS;
+    use super::{MAX_SIZED_FONTS, is_laid_out_unbounded};
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
@@ -1419,6 +1475,35 @@ mod tests {
         assert!(!is_slanted(font_of(upright, "漢")));
         assert!(is_slanted(font_of(oblique, "漢")));
         assert_eq!(font_of(oblique, "😀"), font_of(upright, "😀"));
+    }
+
+    #[test]
+    fn test_a_very_long_line_is_kerned() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let end_of_pairs = |text: &str| {
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+            };
+            fonts.layout_line(text, px(14.), &[run]).x_for_index(20)
+        };
+        let short = "AVAVAVAVAVAVAVAVAVAV Today";
+        let long = format!("{short}{}", " and on it goes".repeat(2000));
+        assert_eq!(end_of_pairs(&long), end_of_pairs(short));
+    }
+
+    #[test]
+    fn test_only_long_lines_of_costly_scripts_are_bounded() {
+        for (words, unbounded) in [
+            ("AVAVA Today and on it goes ", true),
+            ("هذا نص عربي طويل يكفي ", false),
+            ("यह एक लंबा वाक्य है ", false),
+        ] {
+            assert!(is_laid_out_unbounded(words));
+            let long = words.chars().cycle().take(100_000).collect::<String>();
+            assert_eq!(is_laid_out_unbounded(&long), unbounded, "{words}");
+        }
     }
 
     #[test]
