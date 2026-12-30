@@ -535,6 +535,93 @@ impl WgpuAtlasTextures {
             .insert((id, tile_id.0), PendingUpload { bounds, data });
     }
 
+    /// Packs a flush's tiles into one staging buffer and copies each to its texture with one
+    /// submission before the frame's. Safari 26.6 leaves some tiles zeroed, with no error, when each
+    /// is a `write_texture` into an atlas that frames also sample.
+    #[cfg(target_family = "wasm")]
+    fn flush_uploads(&mut self) {
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+        let mut placed = Vec::with_capacity(self.pending_uploads.len());
+        let mut size = 0u64;
+        for ((id, _), upload) in self.pending_uploads.drain() {
+            let Some(texture) = self.storage.get(id) else {
+                continue;
+            };
+            let width = upload.bounds.size.width.0 as u64;
+            let height = upload.bounds.size.height.0 as u64;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let row = width * texture.bytes_per_pixel() as u64;
+            let padded = row.div_ceil(align) * align;
+            // Each tile's size is a multiple of 256, so every start is a multiple of 4.
+            placed.push((id, upload, size, row as usize, padded));
+            size += padded * height;
+        }
+        if placed.is_empty() {
+            return;
+        }
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas uploads"),
+            size,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        // Each write to a mapping is a copy across to JavaScript, so there is only one.
+        let mut bytes = vec![0u8; size as usize];
+        for (_, upload, offset, row, padded) in &placed {
+            for (y, source) in upload.data.chunks_exact(*row).enumerate() {
+                let start = (*offset + y as u64 * *padded) as usize;
+                bytes[start..start + *row].copy_from_slice(source);
+            }
+        }
+        staging
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("a buffer mapped at creation maps")
+            .copy_from_slice(&bytes);
+        staging.unmap();
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("atlas uploads"),
+            });
+        for (id, upload, offset, _, padded) in &placed {
+            let Some(texture) = self.storage.get(*id) else {
+                continue;
+            };
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: *offset,
+                        bytes_per_row: Some(*padded as u32),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.bounds.origin.x.0 as u32,
+                        y: upload.bounds.origin.y.0 as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: upload.bounds.size.width.0 as u32,
+                    height: upload.bounds.size.height.0 as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn flush_uploads(&mut self) {
         for ((id, _), upload) in self.pending_uploads.drain() {
             let Some(texture) = self.storage.get(id) else {
