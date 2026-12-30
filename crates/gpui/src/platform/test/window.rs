@@ -273,7 +273,7 @@ impl TestWindow {
     }
 
     /// Sets the [`DrawOutcome`] returned by the next [`PlatformWindow::draw`] call.
-    #[cfg(all(test, feature = "profiler"))]
+    #[cfg(test)]
     pub(crate) fn set_next_draw_outcome(&self, outcome: DrawOutcome) {
         self.0.lock().next_draw_outcome = Some(outcome);
     }
@@ -755,7 +755,13 @@ impl PlatformWindow for TestWindow {
         state.frame_scheduled.set(true);
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
-            renderer.render_scene(scene, device_size).warn_on_err();
+            if renderer
+                .render_scene(scene, device_size)
+                .warn_on_err()
+                .is_none()
+            {
+                return DrawOutcome::Failed;
+            }
         }
         DrawOutcome::Presented
     }

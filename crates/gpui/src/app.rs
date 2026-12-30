@@ -2428,7 +2428,7 @@ impl App {
                 for window in self.windows.values_mut().flatten() {
                     window.reap_dropped_images();
                     if window.invalidator.is_dirty()
-                        || window.needs_present.get()
+                        || window.present_is_due()
                         || !window.next_frame_callbacks.borrow().is_empty()
                     {
                         window.platform_window.schedule_frame();

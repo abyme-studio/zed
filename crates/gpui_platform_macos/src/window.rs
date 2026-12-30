@@ -2374,9 +2374,12 @@ impl PlatformWindow for MacWindow {
                 log::trace!("no drawable ready, deferring presentation");
                 return gpui::DrawOutcome::Deferred;
             }
-            if !matches!(result, Acquired::Failed) {
-                view_link.did_present();
+            if matches!(result, Acquired::Failed) {
+                drop(this);
+                log::error!("failed to retrieve next drawable");
+                return gpui::DrawOutcome::Failed;
             }
+            view_link.did_present();
             result
         } else {
             Acquired::Synchronous
@@ -2387,8 +2390,7 @@ impl PlatformWindow for MacWindow {
         match acquired {
             Acquired::Drawable(drawable) => this.renderer.draw_with_drawable(scene, Some(drawable)),
             Acquired::Synchronous => this.renderer.draw(scene),
-            Acquired::Failed => log::error!("failed to retrieve next drawable"),
-            Acquired::Pending => unreachable!("deferred above"),
+            Acquired::Failed | Acquired::Pending => unreachable!("answered above"),
         }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
