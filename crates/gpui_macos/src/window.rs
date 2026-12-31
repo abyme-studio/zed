@@ -920,6 +920,13 @@ impl MacWindowState {
         }
     }
 
+    /// Has a frame drawn though GPUI asked for none. A `DisplayLink` ticks by itself.
+    pub(crate) fn wake_frames(&self) {
+        if let FrameSource::View(frames) = &self.frame_source {
+            frames.wake();
+        }
+    }
+
     fn stop_display_link(&mut self) {
         self.drawable.discard();
         match &mut self.frame_source {
@@ -3963,10 +3970,12 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let require_presentation = lock.taken_pictures.take_show_again();
         drop(lock);
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
+            require_presentation,
             ..Default::default()
         });
         window_state.lock().request_frame_callback = Some(callback);
@@ -3984,7 +3993,8 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
-    let require_presentation = lock.renderer.take_late_frame();
+    let require_presentation =
+        lock.renderer.take_late_frame() | lock.taken_pictures.take_show_again();
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
