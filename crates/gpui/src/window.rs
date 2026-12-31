@@ -1403,6 +1403,7 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     keyboard_hides_hover: bool,
+    draws_before_keys: bool,
     redraws_views_alone: bool,
     press_moves_focus: bool,
     touch_gestures: TouchGestureRecognizer,
@@ -2691,6 +2692,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: true,
+            draws_before_keys: true,
             redraws_views_alone: false,
             press_moves_focus: true,
             touch_gestures: TouchGestureRecognizer::new(
@@ -4328,6 +4330,15 @@ impl Window {
     /// view is next drawn.
     pub fn set_keyboard_hides_hover(&mut self, hides: bool) {
         self.keyboard_hides_hover = hides;
+    }
+
+    /// Sets whether a window with something to draw is drawn before each key is dispatched, as it is by
+    /// default, so that a key goes by the elements as they are now. An app whose keys all go to one
+    /// listener that is always there sets it to false: a held key then costs no frame of its own, and
+    /// keys that pile up behind a slow frame are all heard before the next. A focus not drawn yet is
+    /// still drawn first, with its input handler.
+    pub fn set_draws_before_keys(&mut self, draws: bool) {
+        self.draws_before_keys = draws;
     }
 
     /// Sets whether a move of the focus, and a press on an element, draw again only the cached views
@@ -7648,8 +7659,18 @@ impl Window {
         }
     }
 
+    /// Whether what has the focus is in the frame shown.
+    fn focus_is_drawn(&self) -> bool {
+        self.focus.is_none_or(|focus| {
+            self.rendered_frame
+                .dispatch_tree
+                .focusable_node_id(focus)
+                .is_some()
+        })
+    }
+
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
-        if self.invalidator.is_dirty() {
+        if self.invalidator.is_dirty() && (self.draws_before_keys || !self.focus_is_drawn()) {
             self.draw(cx).clear(cx);
         }
 
@@ -12471,6 +12492,73 @@ mod tests {
             cx.simulate_keystrokes("a");
             cx.run_until_parked();
             assert_eq!(hovered(&mut cx), after_a_key, "hides: {hides}");
+        }
+    }
+
+    #[gpui::test]
+    fn test_keys_wait_for_no_frame_where_the_app_says_so(cx: &mut TestAppContext) {
+        struct Keys {
+            focus: [FocusHandle; 2],
+            shown: usize,
+            draws: Rc<Cell<usize>>,
+            heard: Rc<Cell<usize>>,
+        }
+        impl Render for Keys {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.draws.set(self.draws.get() + 1);
+                let heard = self.heard.clone();
+                div()
+                    .track_focus(&self.focus[self.shown])
+                    .size_full()
+                    .capture_key_down(cx.listener(move |_, _, _, cx| {
+                        heard.set(heard.get() + 1);
+                        cx.notify();
+                    }))
+            }
+        }
+        for (before, frames) in [(true, 3), (false, 0)] {
+            let (draws, heard) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+            let window = cx.add_window(|window, cx| {
+                window.set_draws_before_keys(before);
+                let focus = [cx.focus_handle(), cx.focus_handle()];
+                window.focus(&focus[0], cx);
+                Keys { focus, shown: 0, draws: draws.clone(), heard: heard.clone() }
+            });
+            cx.run_until_parked();
+            let press = |window: &mut Window, cx: &mut App| {
+                window.dispatch_keystroke(Keystroke::parse("a").unwrap(), cx);
+            };
+            window
+                .update(cx, |keys, window, cx| {
+                    keys.draws.set(0);
+                    cx.notify();
+                    window.refresh();
+                })
+                .unwrap();
+            // All three come before the next frame.
+            cx.update_window(window.into(), |_, window, cx| {
+                draws.set(0);
+                window.refresh();
+                for _ in 0..3 {
+                    press(window, cx);
+                    window.refresh();
+                }
+                assert_eq!(draws.get(), frames, "draws before keys: {before}");
+            })
+            .unwrap();
+            assert_eq!(heard.get(), 3);
+            // The focus goes to what is not drawn yet: it is drawn, and hears the key.
+            window
+                .update(cx, |keys, window, cx| {
+                    keys.shown = 1;
+                    let next = keys.focus[1].clone();
+                    window.focus(&next, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window: &mut Window, cx| press(window, cx))
+                .unwrap();
+            assert_eq!(heard.get(), 4, "draws before keys: {before}");
         }
     }
 
