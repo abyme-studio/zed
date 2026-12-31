@@ -8,14 +8,14 @@
 //! after them is lost, so the window's picture is then handed over again.
 use super::window::MacWindowState;
 use gpui::BackgroundExecutor;
-use objc2::{class, msg_send, runtime::AnyObject};
+use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSWindow, NSWindowOcclusionState};
 use objc2_quartz_core::CAMetalLayer;
 use parking_lot::Mutex;
 use std::{
     ffi::{c_ulong, c_void},
     rc::Weak,
-    sync::OnceLock,
+    sync::{OnceLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -61,6 +61,10 @@ impl TakenPictures {
 
     fn look(&mut self, queue: Option<Queue>, in_front: bool) -> Next {
         let before = self.before.take();
+        // Behind another app or out of sight none is taken, and coming back to the front hands none over.
+        if !in_front && queue.is_some_and(|queue| queue.waiting > 0) {
+            return Next::LookAgain;
+        }
         if in_front
             && let Some(queue) = queue.filter(|queue| queue.waiting > 0)
             && before.is_none_or(|before| before.taken == queue.taken)
@@ -101,6 +105,9 @@ pub(crate) async fn watch(window: Weak<Mutex<MacWindowState>>, executor: Backgro
             return;
         };
         let mut state = window.lock();
+        if state.closed.load(Ordering::Acquire) {
+            return;
+        }
         let queue = state.picture_layer().and_then(read);
         let in_front = is_in_front(state.native_window());
         match state.taken_pictures.look(queue, in_front) {
@@ -147,12 +154,13 @@ fn read(layer: &CAMetalLayer) -> Option<Queue> {
             ))
         }
     }))?;
-    // SAFETY: `contents` is a live object or null, and only an image queue is given to its functions, with no
+    // SAFETY: `contents` is held for as long as it is asked, and only an image queue is given to its functions, with no
     // place for the times it would write.
     unsafe {
-        let contents: *const AnyObject = msg_send![layer, contents];
-        let queue = contents.cast::<c_void>();
-        if queue.is_null() || core_foundation_sys::base::CFGetTypeID(queue) != type_id() as usize {
+        let contents: Option<Retained<AnyObject>> = msg_send![layer, contents];
+        let contents = contents?;
+        let queue = Retained::as_ptr(&contents).cast::<c_void>();
+        if core_foundation_sys::base::CFGetTypeID(queue) != type_id() as usize {
             return None;
         }
         Some(Queue {
@@ -207,7 +215,7 @@ mod tests {
     #[test]
     fn leaves_a_healthy_or_hidden_window_alone() {
         let mut pictures = TakenPictures::default();
-        for (queue, in_front) in [(queue(0, 7.), true), (queue(2, 7.), false), (None, true)] {
+        for (queue, in_front) in [(queue(0, 7.), true), (queue(0, 7.), false), (None, true)] {
             assert!(pictures.handed());
             assert_eq!(pictures.look(queue, in_front), Next::Rest);
         }
@@ -218,6 +226,16 @@ mod tests {
                 Next::LookAgain
             );
         }
+    }
+
+    #[test]
+    fn asks_nothing_behind_another_app_and_looks_on_until_it_is_in_front() {
+        let mut pictures = TakenPictures::default();
+        for _ in 0..5 {
+            assert_eq!(pictures.look(queue(2, 7.), false), Next::LookAgain);
+        }
+        assert_eq!(pictures.look(queue(2, 7.), true), Next::LookAgain);
+        assert_eq!(pictures.look(queue(2, 7.), true), Next::Ask);
     }
 
     #[test]
