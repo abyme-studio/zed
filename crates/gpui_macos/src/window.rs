@@ -5,6 +5,7 @@ use crate::{
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
+    taken_pictures::{self, TakenPictures},
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -657,7 +658,7 @@ enum FrameSource {
     DisplayLink(Option<WindowFrameSource>),
 }
 
-struct MacWindowState {
+pub(crate) struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
@@ -670,6 +671,7 @@ struct MacWindowState {
     frame_source: FrameSource,
     renderer: renderer::Renderer,
     drawable: DrawableRequest,
+    pub(crate) taken_pictures: TakenPictures,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -724,6 +726,10 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
+    pub(crate) fn picture_layer(&self) -> Option<&objc2_quartz_core::CAMetalLayer> {
+        self.renderer.layer()
+    }
+
     fn move_traffic_light(&mut self) {
         if !self.native_titlebar_visible {
             self.update_native_titlebar_visibility();
@@ -840,7 +846,7 @@ impl MacWindowState {
         })
     }
 
-    fn native_window(&self) -> &NSWindow {
+    pub(crate) fn native_window(&self) -> &NSWindow {
         // SAFETY: `MacWindow::open` initializes this pointer with an `NSWindow` or `NSPanel` instance.
         // Both types can be borrowed as `NSWindow`.
         unsafe { &*self.native_window.cast::<NSWindow>() }
@@ -1201,6 +1207,7 @@ impl MacWindow {
                     frame_source,
                     renderer,
                     drawable: DrawableRequest::default(),
+                    taken_pictures: TakenPictures::default(),
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -2246,6 +2253,10 @@ impl PlatformWindow for MacWindow {
         if !this.renderer.draw_with_drawable(scene, drawable) {
             // The native views stay where the picture on screen has them.
             return gpui::DrawOutcome::Failed;
+        }
+        if this.taken_pictures.handed() {
+            let watch = taken_pictures::watch(Rc::downgrade(&self.0), this.background_executor.clone());
+            this.foreground_executor.spawn(watch).detach();
         }
         drop(this);
         if let Some(view_link) = &self.2 {
