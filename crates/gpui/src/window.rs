@@ -4520,6 +4520,7 @@ impl Window {
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
+        self.next_frame.scene.draw = self.frames_drawn;
 
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
@@ -9985,6 +9986,28 @@ mod tests {
         assert_eq!(platform_window.draw_count(), shown + 1, "it was lost");
         request_frame();
         assert_eq!(platform_window.draw_count(), shown + 1, "it was shown twice");
+    }
+
+    #[gpui::test]
+    fn a_scene_presented_again_is_of_the_draw_it_was_of(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        let drawn = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| {
+                window.rendered_frame.scene.draw
+            })
+            .expect("the scene shown")
+        };
+        let (first, shown) = (drawn(cx), platform_window.draw_count());
+        platform_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        assert_eq!(platform_window.draw_count(), shown + 1);
+        assert_eq!(drawn(cx), first, "it was only shown again");
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .expect("have it drawn");
+        assert_ne!(drawn(cx), first, "another picture is another draw");
     }
 
     /// A renderer whose first frames fail, and how often it was asked for one.

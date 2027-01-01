@@ -41,7 +41,7 @@ use std::{
     ptr, slice,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -64,8 +64,10 @@ pub type Context = Arc<Mutex<InstanceBufferPool>>;
 struct GpuQueue {
     frames: AtomicUsize,
     late: AtomicBool,
-    /// Late frames reported since the last one that came in time.
+    /// Late frames reported since the last one that came in time, or the last new picture.
     reported: AtomicUsize,
+    /// The draw the last frame presented shows ([`Scene::draw`]).
+    draw: AtomicU64,
 }
 
 impl GpuQueue {
@@ -76,12 +78,18 @@ impl GpuQueue {
     /// minute without a frame), the last frame presented may never be shown.
     const LATE: Duration = Duration::from_millis(500);
 
-    /// How many late frames in a row are reported. A frame presented again may
-    /// be late itself, and a GPU that stays this slow would keep an idle window
-    /// presenting without end.
+    /// How many late frames in a row are reported of one picture. A frame
+    /// presented again may be late itself, and a GPU that stays this slow would
+    /// keep an idle window presenting without end. A new picture has tries of its
+    /// own: with those before it counted too, the last one of several could be
+    /// lost, and the window kept an earlier one until the next input.
     const MOST_REPORTED: usize = 3;
 
-    fn committed(&self) {
+    /// A frame of the picture `draw` goes to the GPU.
+    fn committed(&self, draw: u64) {
+        if self.draw.swap(draw, Ordering::AcqRel) != draw {
+            self.reported.store(0, Ordering::Release);
+        }
         self.frames.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -90,6 +98,11 @@ impl GpuQueue {
             self.reported.store(0, Ordering::Release);
         } else if self.reported.load(Ordering::Acquire) < Self::MOST_REPORTED {
             self.late.store(true, Ordering::Release);
+        } else {
+            log::warn!(
+                "the GPU took {took:?} for a picture presented again {} times: it may not be on the screen",
+                Self::MOST_REPORTED
+            );
         }
         self.frames.fetch_sub(1, Ordering::AcqRel);
     }
@@ -622,7 +635,7 @@ impl MetalRenderer {
             }
         };
 
-        self.gpu_queue.committed();
+        self.gpu_queue.committed(scene.draw);
         let queue = self.gpu_queue.clone();
         let committed_at = Instant::now();
         let finished = RcBlock::new(
@@ -1962,14 +1975,14 @@ mod tests {
         let queue = GpuQueue::default();
         assert!(!queue.is_pending());
 
-        queue.committed();
+        queue.committed(1);
         assert!(queue.is_pending());
         queue.finished(Duration::from_millis(16));
         assert!(!queue.is_pending());
         assert!(!queue.take_late(), "a frame in time is not presented again");
 
-        queue.committed();
-        queue.committed();
+        queue.committed(2);
+        queue.committed(3);
         queue.finished(Duration::from_secs(2));
         assert!(!queue.take_late(), "the GPU still works on the last frame");
         queue.finished(Duration::from_millis(16));
@@ -1985,7 +1998,7 @@ mod tests {
         // Each report presents again, which is late too.
         let reports_until_quiet = || {
             for reports in 0..100 {
-                queue.committed();
+                queue.committed(1);
                 queue.finished(Duration::from_secs(1));
                 if !queue.take_late() {
                     assert!(!queue.is_pending(), "nothing may keep the link awake");
@@ -1997,7 +2010,7 @@ mod tests {
         assert_eq!(reports_until_quiet(), GpuQueue::MOST_REPORTED);
         assert_eq!(reports_until_quiet(), 0);
 
-        queue.committed();
+        queue.committed(1);
         queue.finished(Duration::from_millis(16));
         assert!(!queue.is_pending());
         assert_eq!(
@@ -2005,6 +2018,19 @@ mod tests {
             GpuQueue::MOST_REPORTED,
             "a frame in time gives the tries back"
         );
+    }
+
+    #[test]
+    fn the_last_of_several_late_pictures_is_presented_again_too() {
+        let queue = GpuQueue::default();
+        for picture in 1..=8 {
+            queue.committed(picture);
+            queue.finished(Duration::from_secs(1));
+            assert!(
+                queue.take_late(),
+                "picture {picture} may not be on the screen"
+            );
+        }
     }
 
     /// A 16×16 buffer of `format`, each plane filled by `fill(plane, row)`, drawn headless.

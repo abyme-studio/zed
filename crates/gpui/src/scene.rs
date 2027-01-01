@@ -70,6 +70,8 @@ pub struct Scene {
     /// coordinates: `ContentMask::outer` names one by its index and one more. One comes after the
     /// one it is itself inside.
     pub clips: Vec<ContentMask<ScaledPixels>>,
+    /// The draw of its window it came from. One presented again has the same.
+    pub draw: u64,
 }
 
 #[expect(missing_docs)]
