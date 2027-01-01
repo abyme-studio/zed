@@ -1402,6 +1402,7 @@ impl WindowsWindowInner {
             force_render,
             signal_at,
             signal_source,
+            resized: false,
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));

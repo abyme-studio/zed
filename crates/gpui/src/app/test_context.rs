@@ -16,6 +16,21 @@ use std::{
     cell::RefCell, future::Future, ops::Deref, path::PathBuf, rc::Rc, sync::Arc, time::Duration,
 };
 
+/// Drags an edge of `window` to `size` as macOS does: the new size, and a frame asked for in the same step,
+/// which alone draws. Returns how many pictures were shown by the end of it.
+pub(crate) fn drag_edge(app: &AppCell, window: AnyWindowHandle, size: Size<Pixels>) -> usize {
+    let mut test_window = test_window(app, window);
+    let mode = std::mem::replace(&mut app.borrow_mut().mode, GpuiMode::Production);
+    let shown = test_window.draw_count();
+    test_window.simulate_resize(size);
+    test_window.simulate_frame_request(crate::RequestFrameOptions {
+        resized: true,
+        ..Default::default()
+    });
+    app.borrow_mut().mode = mode;
+    test_window.draw_count() - shown
+}
+
 pub(crate) fn test_window(app: &AppCell, window: AnyWindowHandle) -> TestWindow {
     app.borrow_mut()
         .windows
@@ -679,6 +694,12 @@ impl TestAppContext {
             window.dispatch_keystroke(keystroke, cx)
         })
         .unwrap();
+    }
+
+    /// Drags an edge of `window` to `size`, and returns how many pictures of it were shown before the
+    /// platform went on.
+    pub fn drag_edge(&self, window: AnyWindowHandle, size: Size<Pixels>) -> usize {
+        drag_edge(&self.app, window, size)
     }
 
     /// Returns the `TestWindow` backing the given handle.

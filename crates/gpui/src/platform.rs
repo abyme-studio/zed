@@ -1101,6 +1101,9 @@ pub struct RequestFrameOptions {
     pub require_presentation: bool,
     /// Force refresh of all rendering states when true.
     pub force_render: bool,
+    /// The window has another size than its last picture, and is shown at that size with or without a
+    /// new one: this frame is drawn and shown now, whatever holds or paces the window's frames.
+    pub resized: bool,
     /// When the platform first requested this frame, before main-thread dispatch.
     ///
     /// `None` means the captured request time is unavailable.

@@ -13,7 +13,10 @@ use crate::{
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
     Window, WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, GpuiMode, test_context::test_window},
+    app::{
+        GpuiBorrow, GpuiMode,
+        test_context::{drag_edge, test_window},
+    },
 };
 use anyhow::Result;
 use image::RgbaImage;
@@ -137,6 +140,12 @@ impl HeadlessAppContext {
         scale_factor: f32,
     ) {
         test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+    }
+
+    /// Drags an edge of `window` to `size`, and returns how many pictures of it were shown before the
+    /// platform went on.
+    pub fn drag_edge(&mut self, window: AnyWindowHandle, size: Size<Pixels>) -> usize {
+        drag_edge(&self.app, window, size)
     }
 
     /// Advances the simulated clock.

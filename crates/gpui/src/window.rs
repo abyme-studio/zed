@@ -1391,6 +1391,9 @@ pub struct Window {
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     frames_held: Rc<Cell<bool>>,
+    /// The frame being drawn is the first of a new size ([`RequestFrameOptions::resized`]).
+    drawing_resized: Rc<Cell<bool>>,
+    settles_resize: SettlesResize,
     failed_presents: Rc<FailedPresents>,
     present_retry_timer: Option<Task<()>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
@@ -1456,6 +1459,8 @@ pub(crate) struct InputRateTracker {
 }
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
+
+type SettlesResize = Rc<RefCell<Option<Rc<dyn Fn(Instant, &mut crate::AsyncApp) -> bool>>>>;
 
 /// Presentations of the rendered scene that failed in a row.
 ///
@@ -1900,6 +1905,8 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let frames_held = Rc::new(Cell::new(false));
+        let drawing_resized = Rc::new(Cell::new(false));
+        let settles_resize: SettlesResize = Default::default();
         let failed_presents = Rc::new(FailedPresents::default());
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
@@ -2068,6 +2075,8 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let frames_held = frames_held.clone();
+            let drawing_resized = drawing_resized.clone();
+            let settles_resize = settles_resize.clone();
             let failed_presents = failed_presents.clone();
             let scene_animation_interval = scene_animation_interval.clone();
             // An animated scene that failed waits out its pause as any other does.
@@ -2174,9 +2183,11 @@ impl Window {
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
                 let now = Instant::now();
+                let resized = request_frame_options.resized;
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand
+                    && !resized
                     && (frames_held.get() || frame_pacer.should_defer(now, min_frame_interval))
                 {
                     // Don't lose a pending forced render to throttling.
@@ -2242,10 +2253,12 @@ impl Window {
 
                 let should_draw = invalidator.is_dirty() || force_render;
                 let should_present = request_frame_options.require_presentation
+                    || resized
                     || present_is_due()
                     || animation_interval().is_some()
                     || high_rate_input;
                 let mut draw_outcome = None;
+                drawing_resized.set(resized);
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -2276,7 +2289,30 @@ impl Window {
                                 )
                             })
                             .log_err();
-                    })
+                    });
+                    // The window has its new size with or without this picture, so it waits for what the
+                    // app still makes of that size only here, and is shown whatever came.
+                    if resized && draw_outcome.is_none() {
+                        let settles = settles_resize.borrow().clone();
+                        while frames_held.get()
+                            && settles
+                                .as_ref()
+                                .is_some_and(|settles| settles(now, &mut cx))
+                        {
+                            handle
+                                .update(&mut cx, |_, window, cx| {
+                                    if window.invalidator.is_dirty() {
+                                        window.draw(cx).clear(cx);
+                                    }
+                                })
+                                .log_err();
+                        }
+                        handle
+                            .update(&mut cx, |_, window, cx| {
+                                draw_outcome = Some(window.present(cx));
+                            })
+                            .log_err();
+                    }
                 } else if should_present {
                     // A frame drawn outside a frame request (a key's dispatch draws a dirty window
                     // first) is presented here: measured too, or it would go uncounted.
@@ -2292,6 +2328,7 @@ impl Window {
                             .log_err();
                     })
                 }
+                drawing_resized.set(false);
 
                 handle
                     .update(&mut cx, |_, window, _| {
@@ -2684,6 +2721,8 @@ impl Window {
             hovered,
             needs_present,
             frames_held,
+            drawing_resized,
+            settles_resize,
             failed_presents,
             present_retry_timer: None,
             scene_animation_interval,
@@ -3485,9 +3524,25 @@ impl Window {
     /// [`Self::draw`] draws, is shown in the first frame after they are let go. For content that
     /// changes in several steps and has to be laid out between them. Only a frame the platform asks
     /// for is held, and whoever holds them lets them go. Held while a frame is being drawn, that one is
-    /// not shown either.
+    /// not shown either. None of a new size is held ([`Self::on_resize_held`]).
     pub fn hold_frames(&self, held: bool) {
         self.frames_held.set(held);
+    }
+
+    /// Whether the frame being drawn is the first of a new size of the window, which is shown though frames are held.
+    pub fn is_drawing_resized(&self) -> bool {
+        self.drawing_resized.get()
+    }
+
+    /// Has `settles` wait, on this thread, for what a hold begun by a frame of a new size waits for: the
+    /// platform shows the window at that size as soon as the frame's request returns. It is given when the frame began, and
+    /// answers whether the window is to be drawn again before it is shown. Asked again while frames are still
+    /// held then, so it keeps the time itself. It runs outside the window's update.
+    pub fn on_resize_held(
+        &self,
+        settles: impl Fn(Instant, &mut crate::AsyncApp) -> bool + 'static,
+    ) {
+        *self.settles_resize.borrow_mut() = Some(Rc::new(settles));
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -10937,6 +10992,103 @@ mod tests {
             draws + 1,
             "the scene is shown again though nothing changed"
         );
+    }
+
+    /// A window's edge dragged by somebody, its content holding each frame for an answer that comes late:
+    /// the platform shows the window at each new size, so each has its own picture.
+    #[gpui::test]
+    fn each_size_of_a_dragged_edge_has_its_picture_though_frames_are_held(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| HoldsItself { left: usize::MAX });
+        let mut test_window = cx.test_window(window.into());
+        let mut shown = Vec::new();
+        for step in 0..10 {
+            let draws = test_window.draw_count();
+            test_window.simulate_resize(size(px(800. + step as f32), px(600.)));
+            test_window.simulate_frame_request(RequestFrameOptions {
+                resized: true,
+                ..Default::default()
+            });
+            shown.push(test_window.draw_count() - draws);
+        }
+        assert_eq!(shown, [1; 10], "pictures shown at each size");
+    }
+
+    /// What a frame of a new size waits for comes in its own request, and is in the picture shown.
+    #[gpui::test]
+    fn a_frame_of_a_new_size_is_shown_once_with_what_it_waited_for(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx.add_window(|_, _| HoldsItself { left: 1 });
+        let mut test_window = cx.test_window(window.into());
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        let asked = Rc::new(Cell::new(0));
+        window
+            .update(cx, |view, gpui_window, _| {
+                view.left = 1;
+                gpui_window.hold_frames(false);
+                gpui_window.on_resize_held({
+                    let asked = asked.clone();
+                    move |_, cx| {
+                        asked.set(asked.get() + 1);
+                        window
+                            .update(cx, |_, window, _| {
+                                assert!(window.is_drawing_resized());
+                                window.hold_frames(false);
+                                window.refresh();
+                            })
+                            .is_ok()
+                    }
+                });
+            })
+            .expect("have the next draw hold");
+        let draws = test_window.draw_count();
+        test_window.simulate_resize(size(px(801.), px(600.)));
+        test_window.simulate_frame_request(RequestFrameOptions {
+            resized: true,
+            ..Default::default()
+        });
+        assert_eq!(asked.get(), 1, "what it waited for was asked for once");
+        assert_eq!(test_window.draw_count(), draws + 1, "one picture is shown");
+        let left = window.update(cx, |view, window, _| {
+            (
+                view.left,
+                window.is_drawing_resized(),
+                window.needs_present.get(),
+            )
+        });
+        assert_eq!(left.expect("the window is open"), (0, false, false));
+    }
+
+    /// A window behind another is drawn seldom, but not while its edge is dragged.
+    #[gpui::test]
+    fn each_size_of_a_dragged_edge_has_its_picture_though_frames_are_paced(
+        cx: &mut TestAppContext,
+    ) {
+        // As a test, GPUI draws by itself what is dirty, and nothing is left for a pace.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let options = WindowOptions {
+            inactive_frame_interval: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        };
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window(options, |_, cx| cx.new(|_| Empty))
+            .expect("open a window");
+        let mut test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(false);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        // The last size's picture leaves nothing waiting, which would pass the pace by itself.
+        let mut shown = Vec::new();
+        for step in 0..10 {
+            let draws = test_window.draw_count();
+            test_window.simulate_resize(size(px(800. + step as f32), px(600.)));
+            test_window.simulate_frame_request(RequestFrameOptions {
+                resized: true,
+                ..Default::default()
+            });
+            shown.push(test_window.draw_count() - draws);
+        }
+        assert_eq!(shown, [1; 10], "pictures shown at each size");
     }
 
     #[gpui::test]

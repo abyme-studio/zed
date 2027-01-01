@@ -45,10 +45,10 @@ use objc2_app_kit::{
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -1304,16 +1304,7 @@ impl MacWindow {
                     | NSAutoresizingMaskOptions::ViewHeightSizable];
             let _: () = msg_send![native_view, setWantsBestResolutionOpenGLSurface: Bool::YES];
 
-            // From winit crate: On Mojave, views automatically become layer-backed shortly after
-            // being added to a native_window. Changing the layer-backedness of a view breaks the
-            // association between the view and its associated OpenGL context. To work around this,
-            // on we explicitly make the view layer-backed up front so that AppKit doesn't do it
-            // itself and break the association with its context.
-            let _: () = msg_send![native_view, setWantsLayer: Bool::YES];
-            let _: () = msg_send![
-            native_view,
-            setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawPolicy::DuringViewResize
-            ];
+            back_with_layer(&*native_view.cast::<NSView>());
 
             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
             let _: () = msg_send![content_view, addSubview: native_view];
@@ -3703,19 +3694,37 @@ extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     }
 }
 
+/// Backs the window's view with its Metal layer, which is drawn anew at each size.
+fn back_with_layer(view: &NSView) {
+    // From winit crate: On Mojave, views automatically become layer-backed shortly after
+    // being added to a native_window. Changing the layer-backedness of a view breaks the
+    // association between the view and its associated OpenGL context. To work around this,
+    // on we explicitly make the view layer-backed up front so that AppKit doesn't do it
+    // itself and break the association with its context.
+    view.setWantsLayer(true);
+    view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+    // A picture of another size stands at the top left corner: AppKit's own choice stretches it over the
+    // view, and is written over what the layer itself says.
+    view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
+}
+
 // Update the window scale factor and drawable size, and call the resize callback if any.
 fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
     let mut lock = window_state.as_ref().lock();
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
     let drawable_size = size.to_device_pixels(scale_factor);
+    let native_view = lock.native_view.cast::<NSView>();
+    let mut rescaled = false;
     let layer = lock.renderer.layer_ptr().cast::<AnyObject>();
     if !layer.is_null() {
         unsafe {
+            let was: f64 = msg_send![layer, contentsScale];
             let _: () = msg_send![
                 layer,
                 setContentsScale: scale_factor as f64
             ];
+            rescaled = was != scale_factor as f64;
         }
     }
 
@@ -3727,7 +3736,14 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
         drop(lock);
         callback(content_size, scale_factor);
         window_state.as_ref().lock().resize_callback = Some(callback);
-    };
+    } else {
+        drop(lock);
+    }
+    // The last picture has the pixels of the scale before, and would stand twice or half as large.
+    if rescaled {
+        // SAFETY: the view lives as long as its window's state, and AppKit calls on the main thread.
+        unsafe { native_view.as_ref() }.setNeedsDisplay(true);
+    }
 }
 
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3934,6 +3950,11 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    // A drag of an edge is one event of AppKit's: what each size's picture was drawn with goes with it.
+    autoreleasepool(|_| display_resized(this));
+}
+
+fn display_resized(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
@@ -3944,6 +3965,7 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
+            resized: true,
             ..Default::default()
         });
 
@@ -4744,6 +4766,21 @@ mod tests {
                     "{style:?} fell back to the arrow"
                 );
             }
+        });
+    }
+
+    /// Until a window's new size has its picture, the last one stands at the corner, unstretched.
+    #[test]
+    fn a_picture_of_another_size_is_not_stretched() {
+        autoreleasepool(|_| {
+            // SAFETY: a view in no window, used by this thread alone.
+            let view = NSView::new(unsafe { MainThreadMarker::new_unchecked() });
+            back_with_layer(&view);
+            let layer = view.layer().expect("the view has a layer");
+            // SAFETY: the constant is Core Animation's own.
+            assert_eq!(&*layer.contentsGravity(), unsafe {
+                objc2_quartz_core::kCAGravityTopLeft
+            });
         });
     }
 
