@@ -35,6 +35,8 @@ enum Next {
     /// Nothing waits, so nobody looks until another picture is handed over.
     Rest,
     LookAgain,
+    /// As `LookAgain`, and the log is told why nothing is asked.
+    Say,
     Ask,
     /// It takes them again: the window's picture is to be handed over once more.
     ShowAgain,
@@ -46,12 +48,18 @@ pub(crate) struct TakenPictures {
     before: Option<Queue>,
     tries: u8,
     show_again: bool,
+    /// The last one taken, as a look found it while the window was not in front.
+    behind: Option<f64>,
+    /// The log has this wait, which ends when nobody looks any more.
+    said: bool,
 }
 
 impl TakenPictures {
     /// A picture was handed over. Whether a look is to be started.
     pub(crate) fn handed(&mut self) -> bool {
-        !std::mem::replace(&mut self.looking, true)
+        let starts = !std::mem::replace(&mut self.looking, true);
+        self.said &= !starts;
+        starts
     }
 
     /// Whether the next frame is to be handed over though nothing in it changed. Said once.
@@ -61,9 +69,16 @@ impl TakenPictures {
 
     fn look(&mut self, queue: Option<Queue>, in_front: bool) -> Next {
         let before = self.before.take();
+        let behind = self.behind.take();
         // Behind another app or out of sight none is taken, and coming back to the front hands none over.
-        if !in_front && queue.is_some_and(|queue| queue.waiting > 0) {
-            return Next::LookAgain;
+        if !in_front && let Some(queue) = queue.filter(|queue| queue.waiting > 0) {
+            self.behind = Some(queue.taken);
+            let stands = behind == Some(queue.taken);
+            return if stands && !std::mem::replace(&mut self.said, true) {
+                Next::Say
+            } else {
+                Next::LookAgain
+            };
         }
         if in_front
             && let Some(queue) = queue.filter(|queue| queue.waiting > 0)
@@ -109,10 +124,13 @@ pub(crate) async fn watch(window: Weak<Mutex<MacWindowState>>, executor: Backgro
             return;
         }
         let queue = state.picture_layer().and_then(read);
-        let in_front = is_in_front(state.native_window());
-        match state.taken_pictures.look(queue, in_front) {
+        let (active, visible) = is_in_front(state.native_window());
+        match state.taken_pictures.look(queue, active && visible) {
             Next::Rest => return,
             Next::LookAgain => {}
+            Next::Say => log::warn!(
+                "macOS takes no more of the window's pictures ({queue:?}), and it is not in front (app active: {active}, window visible: {visible}): nothing is asked until it is"
+            ),
             Next::ShowAgain => {
                 state.wake_frames();
                 return;
@@ -176,16 +194,17 @@ fn function(name: &std::ffi::CStr) -> Option<*mut c_void> {
     (!found.is_null()).then_some(found)
 }
 
-fn is_in_front(window: &NSWindow) -> bool {
+/// Whether the app is the active one, and whether anything of the window is in sight: in front it is both.
+fn is_in_front(window: &NSWindow) -> (bool, bool) {
     // SAFETY: as in `watch`.
     let active: bool = unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         msg_send![app, isActive]
     };
-    active
-        && window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
+    let visible = window
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible);
+    (active, visible)
 }
 
 #[cfg(test)]
@@ -232,10 +251,30 @@ mod tests {
     fn asks_nothing_behind_another_app_and_looks_on_until_it_is_in_front() {
         let mut pictures = TakenPictures::default();
         for _ in 0..5 {
-            assert_eq!(pictures.look(queue(2, 7.), false), Next::LookAgain);
+            assert_ne!(pictures.look(queue(2, 7.), false), Next::Ask);
         }
         assert_eq!(pictures.look(queue(2, 7.), true), Next::LookAgain);
         assert_eq!(pictures.look(queue(2, 7.), true), Next::Ask);
+    }
+
+    #[test]
+    fn says_once_a_wait_that_it_is_not_in_front() {
+        let mut pictures = TakenPictures::default();
+        for _ in 0..2 {
+            assert!(pictures.handed());
+            // One taken between two looks is no wait.
+            for (taken, next) in [
+                (6., Next::LookAgain),
+                (7., Next::LookAgain),
+                (7., Next::Say),
+                (7., Next::LookAgain),
+                (8., Next::LookAgain),
+                (8., Next::LookAgain),
+            ] {
+                assert_eq!(pictures.look(queue(2, taken), false), next);
+            }
+            assert_eq!(pictures.look(queue(0, 9.), false), Next::Rest);
+        }
     }
 
     #[test]
